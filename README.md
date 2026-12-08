@@ -177,6 +177,16 @@ example.com {
         cache_disk_item_max_size 100MB
         cache_disk_max_size 10GB
         cache_disk_max_count 100000
+        # Two-tier cache (see "Two-Tier Cache" below): persist every entry to disk
+        # in the background and promote disk hits into memory (default false).
+        cache_disk_write_through true
+        
+        # Collapse concurrent misses for the same key into one origin request
+        # (see "Request Collapsing" below; default true).
+        miss_collapse true
+        miss_collapse_wait 15s
+        miss_collapse_max_waiters 256
+        miss_collapse_pass_ttl 30s
         
         # Range request support (see "Range Requests" below).
         # On a cache miss carrying a Range header, fetch the full representation to
@@ -622,8 +632,48 @@ plain pass-through of its original range request, which the origin answers direc
 A follower never blocks indefinitely and never fails a request that would otherwise
 have succeeded — the worst case is the behavior you had before collapsing existed.
 
-Only range fills are collapsed. Ordinary misses are cheap and keep their existing
-concurrent behavior rather than serializing behind a leader.
+Ordinary misses are collapsed the same way (`miss_collapse`, default `true`). For a
+CMS a miss is a full page render, often queued behind other renders, so N concurrent
+requests for one cold page would otherwise mean N renders added to that queue. The
+first request renders; the others wait up to `miss_collapse_wait` (default `15s`) and
+are then served from the stored entry (`X-Sidekick-Cache: HIT`). The same degrade-open
+rules apply, plus:
+
+- If the leader's response is not stored (private, `no-store`, a refused header, an
+  uncacheable status, too large), followers are released immediately and go to the
+  origin; they do not wait for the timeout.
+- A URL whose response the origin itself made uncacheable is exempt from collapsing for
+  `miss_collapse_pass_ttl` (default `30s`, "hit-for-pass"), so its concurrent requests
+  run in parallel instead of queueing behind one another.
+- At most `miss_collapse_max_waiters` (default `256`) followers wait per key; beyond
+  that, requests go to the origin.
+- Each request waits behind a leader at most twice (a leader that aborted, or one
+  whose entry was gone before the follower read it), so waits never chain.
+
+Outcomes are counted in `caddy_sidekick_miss_collapse_total{outcome}`.
+
+## Two-Tier Cache
+
+By default an entry that fits `cache_memory_item_max_size` is stored in memory only, and
+disk holds only larger entries. When the working set outgrows `cache_memory_max_count`
+or `cache_memory_max_size`, the memory LRU silently drops entries, and a reload or
+restart empties the memory tier entirely.
+
+`cache_disk_write_through true` makes disk the retention tier and memory the hot subset:
+
+- Every memory store is also written to disk in the background (bounded concurrency,
+  outside the global locks), so memory eviction and reloads no longer lose entries.
+- A disk hit is promoted back into memory, so a warm page is served from memory again.
+- Disk writes go through a temp file and a rename; a crash or index rebuild never
+  observes a half-written entry.
+- A purge or flush always wins over a pending background write.
+- Flushing renames the cache tree aside and deletes it in the background, so purging a
+  large disk tier does not stall requests. A `/*` purge is treated as a full flush.
+
+Size the disk tier (`cache_disk_max_size`, `cache_disk_max_count`) for the working set
+over the cache TTL; memory only needs to hold the hot set. Capacity evictions per tier are
+counted in `caddy_sidekick_cache_evictions_total{tier,reason}`, persists and promotions
+in `caddy_sidekick_tier_operations_total{operation}`.
 
 ## Downstream Cacheability
 

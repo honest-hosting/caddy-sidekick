@@ -133,6 +133,35 @@ func (m *Metadata) HeaderValue(name string) string {
 	return ""
 }
 
+// clone returns a copy whose header list can be appended to without affecting m.
+// The inner key/value pairs are never mutated in place, so they are shared.
+func (m *Metadata) clone() *Metadata {
+	if m == nil {
+		return nil
+	}
+	c := *m
+	c.Header = append(make([][]string, 0, len(m.Header)+1), m.Header...)
+	return &c
+}
+
+// withoutHeader returns a copy of m with every entry for name removed. Used to
+// strip storage-internal markers before an entry is served or promoted.
+func (m *Metadata) withoutHeader(name string) *Metadata {
+	c := m.clone()
+	if c == nil {
+		return nil
+	}
+	kept := c.Header[:0]
+	for _, kv := range c.Header {
+		if len(kv) == 2 && kv[0] == name {
+			continue
+		}
+		kept = append(kept, kv)
+	}
+	c.Header = kept
+	return c
+}
+
 func (m *Metadata) SetHeader(hdr http.Header) {
 	for key := range hdr {
 		ok := slices.Contains(hdrResCacheList, key)
@@ -142,15 +171,25 @@ func (m *Metadata) SetHeader(hdr http.Header) {
 	}
 }
 
+// WriteToFile writes the metadata atomically (temp file + rename), so a reader or
+// an index rebuild after a crash never sees a truncated metadata file.
 func (m *Metadata) WriteToFile(fp string) error {
-	fd, err := os.OpenFile(fp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	tmp := fp + ".tmp"
+	fd, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
 	}
-	defer fd.Close() //nolint:errcheck
 
-	enc := json.NewEncoder(fd)
-	return enc.Encode(m)
+	if err := json.NewEncoder(fd).Encode(m); err != nil {
+		_ = fd.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := fd.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, fp)
 }
 
 func (m *Metadata) LoadFromFile(fp string) error {

@@ -44,6 +44,16 @@ type MetricsCollector struct {
 	// is visible without guessing.
 	bypassReasons *prometheus.CounterVec
 
+	// Capacity evictions per tier and reason. Without this, LRU loss is only
+	// visible as an unexplained re-MISS in access logs.
+	evictions *prometheus.CounterVec
+
+	// Two-tier bookkeeping: write-through persists and disk-to-memory promotions.
+	tierOperations *prometheus.CounterVec
+
+	// Outcomes of ordinary (non-range) miss collapsing.
+	missCollapse *prometheus.CounterVec
+
 	// Response time histogram
 	responseTime *prometheus.HistogramVec
 
@@ -221,6 +231,36 @@ func (m *MetricsCollector) initMetrics() {
 	m.registry.MustRegister(m.bypassReasons)
 	_ = prometheus.DefaultRegisterer.Register(m.bypassReasons)
 
+	m.evictions = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "caddy_sidekick_cache_evictions_total",
+			Help: "Entries dropped to satisfy a capacity limit, by tier (memory, disk) and limit (count, cost/size)",
+		},
+		[]string{"tier", "reason"},
+	)
+	m.registry.MustRegister(m.evictions)
+	_ = prometheus.DefaultRegisterer.Register(m.evictions)
+
+	m.tierOperations = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "caddy_sidekick_tier_operations_total",
+			Help: "Two-tier cache operations: write-through persists (persist_ok, persist_error, persist_skipped) and disk-to-memory promotions (promote)",
+		},
+		[]string{"operation"},
+	)
+	m.registry.MustRegister(m.tierOperations)
+	_ = prometheus.DefaultRegisterer.Register(m.tierOperations)
+
+	m.missCollapse = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "caddy_sidekick_miss_collapse_total",
+			Help: "Ordinary miss collapsing: leader fills, followers served after a fill, and follower fallbacks to the origin by reason",
+		},
+		[]string{"outcome"},
+	)
+	m.registry.MustRegister(m.missCollapse)
+	_ = prometheus.DefaultRegisterer.Register(m.missCollapse)
+
 	// Response time
 	m.responseTime = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
@@ -252,6 +292,51 @@ func (m *MetricsCollector) initMetrics() {
 	}
 	for _, reason := range bypassReasonLabels {
 		m.bypassReasons.WithLabelValues(reason).Add(0)
+	}
+	for _, ev := range [][2]string{{"memory", "count"}, {"memory", "cost"}, {"disk", "count"}, {"disk", "size"}} {
+		m.evictions.WithLabelValues(ev[0], ev[1]).Add(0)
+	}
+	for _, op := range []string{"persist_ok", "persist_error", "persist_skipped", "promote"} {
+		m.tierOperations.WithLabelValues(op).Add(0)
+	}
+	for _, op := range []string{"leader", "collapsed", "fallback_timeout", "fallback_uncacheable", "fallback_waiters", "fallback_retry", "pass_marked", "pass_skipped"} {
+		m.missCollapse.WithLabelValues(op).Add(0)
+	}
+}
+
+// RecordEviction counts one capacity eviction from a cache tier.
+func (m *MetricsCollector) RecordEviction(tier, reason string) {
+	if m == nil {
+		return
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.evictions != nil {
+		m.evictions.WithLabelValues(tier, reason).Inc()
+	}
+}
+
+// RecordTierOperation counts write-through persists and disk-to-memory promotions.
+func (m *MetricsCollector) RecordTierOperation(operation string) {
+	if m == nil {
+		return
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.tierOperations != nil {
+		m.tierOperations.WithLabelValues(operation).Inc()
+	}
+}
+
+// RecordMissCollapse counts one ordinary-miss collapsing outcome.
+func (m *MetricsCollector) RecordMissCollapse(outcome string) {
+	if m == nil {
+		return
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.missCollapse != nil {
+		m.missCollapse.WithLabelValues(outcome).Inc()
 	}
 }
 

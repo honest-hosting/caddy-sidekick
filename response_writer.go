@@ -176,6 +176,16 @@ type ResponseWriter struct {
 	// a range afterwards: the client has already received a complete response.
 	fillAbandoned bool
 
+	// stored records that Close stored this response in the cache. Read by the
+	// request goroutine after Close returns.
+	stored bool
+
+	// originUncacheable records that the origin itself made this response
+	// uncacheable (private/no-store, a header we refuse to store,
+	// or a declared size over the limit), as opposed to a transient reason such as
+	// an error status. Such URLs are exempted from miss collapsing for a while.
+	originUncacheable bool
+
 	// Reference to parent
 	sidekick *Sidekick
 }
@@ -254,6 +264,8 @@ func (r *ResponseWriter) Close() error {
 			cacheErr = r.SetWithKey(r.cacheKey, meta, dataToCache)
 			if cacheErr != nil {
 				r.Error("Failed to cache response", zap.Error(cacheErr))
+			} else {
+				r.stored = true
 			}
 		})
 		return cacheErr
@@ -276,9 +288,15 @@ func (r *ResponseWriter) WriteHeader(status int) {
 
 	hdr := r.Header()
 
+	// Whether the status alone allows caching. If it does and the response is
+	// still bypassed below, the reason is the origin's response itself, which is
+	// stable enough to exempt the URL from miss collapsing for a while.
+	statusCacheable := !bypass
+
 	// check if response should not be cached
 	if hasUncacheableHeader(hdr) {
 		bypass = true
+		r.originUncacheable = statusCacheable
 	}
 
 	// Check Content-Length if available
@@ -287,6 +305,7 @@ func (r *ResponseWriter) WriteHeader(status int) {
 			// Check if disk caching is disabled (0) or if size exceeds limit
 			if r.maxCacheableSize == 0 || (r.maxCacheableSize > 0 && size > int64(r.maxCacheableSize)) {
 				bypass = true
+				r.originUncacheable = statusCacheable
 				r.Debug("Bypass caching due to Content-Length exceeding disk limit", zap.Int64("size", size), zap.Int("limit", r.maxCacheableSize))
 			}
 		}
@@ -304,6 +323,7 @@ func (r *ResponseWriter) WriteHeader(status int) {
 		if strings.Contains(cc, "no-store") || strings.Contains(cc, "private") {
 			bypass = true
 			originPrivate = true
+			r.originUncacheable = statusCacheable
 			r.Debug("Bypass caching because the origin marked the response uncacheable",
 				zap.String("cache_control", cc))
 		}

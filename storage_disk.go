@@ -79,6 +79,15 @@ func (dc *DiskCache) Get(key string) (*DiskCacheItem, error) {
 	return *item, nil
 }
 
+// Peek returns an indexed item without touching its LRU position.
+func (dc *DiskCache) Peek(key string) (*DiskCacheItem, bool) {
+	item, exists := dc.lru.Peek(key)
+	if !exists || item == nil || *item == nil {
+		return nil, false
+	}
+	return *item, true
+}
+
 // Put adds or updates an item in disk cache
 func (dc *DiskCache) Put(key string, item *DiskCacheItem) error {
 	// Check item size limit
@@ -202,6 +211,7 @@ func (dc *DiskCache) evictForSpace(neededSpace int64) {
 				evictedSize += (*item).Size
 				evictedCount++
 				_ = dc.Delete(key)
+				GetMetrics().RecordEviction("disk", "size")
 				currentUsage = dc.diskUsage.Load()
 			}
 		}
@@ -229,6 +239,7 @@ func (dc *DiskCache) evictForCount() {
 	lruKeys := dc.lru.GetLRUKeys(int(toEvict))
 	for _, key := range lruKeys {
 		_ = dc.Delete(key)
+		GetMetrics().RecordEviction("disk", "count")
 		evicted++
 		if int64(evicted) >= toEvict {
 			break
@@ -376,24 +387,40 @@ func (s *Storage) storeDataToDisk(cacheDir, dataFilePath string, data []byte, md
 		md.Header = append(md.Header, []string{"X-Compression-Type", compressionType})
 	}
 
-	// Save metadata
-	metadataPath := filepath.Join(cacheDir, "metadata.json")
-	if err := md.WriteToFile(metadataPath); err != nil {
-		return fmt.Errorf("failed to save metadata: %w", err)
-	}
-
-	// Write data file
-	s.fileMu.Lock()
-	defer s.fileMu.Unlock()
-
-	file, err := os.Create(dataFilePath)
+	// Write the data to a temp file outside fileMu, then publish it with a rename.
+	//
+	// fileMu is storage-wide, so holding it across the write stalled every disk
+	// read in the process for the duration of each store; with a write-through
+	// tier every MISS stores to disk. Only the rename, which swaps what readers
+	// can open, needs the lock. The rename also means a crash or a concurrent
+	// index rebuild can never observe a half-written body.
+	tmpPath := dataFilePath + ".tmp"
+	file, err := os.Create(tmpPath)
 	if err != nil {
 		return fmt.Errorf("failed to create data file: %w", err)
 	}
-	defer func() { _ = file.Close() }()
-
 	if _, err := file.Write(compressedData); err != nil {
+		_ = file.Close()
+		_ = os.Remove(tmpPath)
 		return fmt.Errorf("failed to write data: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("failed to close data file: %w", err)
+	}
+
+	s.fileMu.Lock()
+	err = os.Rename(tmpPath, dataFilePath)
+	s.fileMu.Unlock()
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("failed to publish data file: %w", err)
+	}
+
+	// Metadata last: an entry is only complete once its metadata exists.
+	metadataPath := filepath.Join(cacheDir, "metadata.json")
+	if err := md.WriteToFile(metadataPath); err != nil {
+		return fmt.Errorf("failed to save metadata: %w", err)
 	}
 
 	return nil

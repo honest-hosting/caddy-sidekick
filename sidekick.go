@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
@@ -102,6 +103,31 @@ type Sidekick struct {
 	// collapse a pessimization.
 	RangeFillCollapseWait caddy.Duration `json:"range_fill_collapse_wait,omitempty"`
 
+	// CacheDiskWriteThrough turns the two tiers into a hierarchy: every entry is
+	// persisted to disk (in the background) as well as stored in memory, and disk
+	// hits are promoted back into memory. Memory then only decides what is FAST,
+	// not what is KEPT, so an LRU eviction or a config reload costs a disk read
+	// instead of a full origin render. Off by default (legacy: disk holds only
+	// entries too large for memory). Pointer for the same reason as RangeFill.
+	CacheDiskWriteThrough *bool `json:"cache_disk_write_through,omitempty"`
+
+	// MissCollapse makes concurrent misses for the same cache key wait for a
+	// single origin render instead of each rendering the page. Defaults to
+	// enabled; pointer for the same reason as RangeFill.
+	MissCollapse *bool `json:"miss_collapse,omitempty"`
+	// MissCollapseWait bounds how long a follower waits for the leader's render
+	// before going to the origin itself.
+	MissCollapseWait caddy.Duration `json:"miss_collapse_wait,omitempty"`
+	// MissCollapseMaxWaiters bounds followers per key; beyond it, requests go to
+	// the origin rather than queueing without limit.
+	MissCollapseMaxWaiters int `json:"miss_collapse_max_waiters,omitempty"`
+	// MissCollapsePassTTL is how long a URL whose response the origin made
+	// uncacheable (private, no-store, a header Sidekick refuses to store, too large) is
+	// exempt from collapsing, so that its concurrent requests are not serialized
+	// behind one another ("hit-for-pass").
+	MissCollapsePassTTL caddy.Duration `json:"miss_collapse_pass_ttl,omitempty"`
+	passMarks           *passMarker
+
 	// Cache key configuration
 	CacheKeyHeaders []string `json:"cache_key_headers,omitempty"`
 	// CacheKeyQueries lists the query parameters that vary the cache key; a trailing
@@ -147,6 +173,11 @@ type inflightFill struct {
 	// closeOnce guards done against a double close when several requests share the
 	// record and each releases it.
 	closeOnce sync.Once
+	// outcome is what the leader's fetch produced (fillStored, ...). Written
+	// before done is closed, read by followers after it is.
+	outcome atomic.Int32
+	// waiters counts followers currently waiting on this fill.
+	waiters atomic.Int32
 }
 
 // acquireFill returns the in-flight record for a key, creating it if absent. The
@@ -463,6 +494,47 @@ func (s *Sidekick) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				}
 				s.RangeFillCollapseWait = caddy.Duration(dur)
 
+			case "cache_disk_write_through":
+				b, err := strconv.ParseBool(value)
+				if err != nil {
+					return d.Errf("cache_disk_write_through must be true or false")
+				}
+				s.CacheDiskWriteThrough = &b
+
+			case "miss_collapse":
+				b, err := strconv.ParseBool(value)
+				if err != nil {
+					return d.Errf("miss_collapse must be true or false")
+				}
+				s.MissCollapse = &b
+
+			case "miss_collapse_wait":
+				dur, err := caddy.ParseDuration(value)
+				if err != nil {
+					return d.Errf("invalid miss_collapse_wait: %v", err)
+				}
+				if dur <= 0 {
+					return d.Errf("miss_collapse_wait must be positive (use miss_collapse false to disable)")
+				}
+				s.MissCollapseWait = caddy.Duration(dur)
+
+			case "miss_collapse_max_waiters":
+				n, err := strconv.Atoi(value)
+				if err != nil || n <= 0 {
+					return d.Errf("miss_collapse_max_waiters must be a positive integer")
+				}
+				s.MissCollapseMaxWaiters = n
+
+			case "miss_collapse_pass_ttl":
+				dur, err := caddy.ParseDuration(value)
+				if err != nil {
+					return d.Errf("invalid miss_collapse_pass_ttl: %v", err)
+				}
+				if dur < 0 {
+					return d.Errf("miss_collapse_pass_ttl must not be negative")
+				}
+				s.MissCollapsePassTTL = caddy.Duration(dur)
+
 			case "cache_memory_stream_to_disk_size":
 				size, err := parseSize(value)
 				if err != nil {
@@ -644,8 +716,17 @@ const (
 	// Short on purpose: a follower that waits longer than the origin would have taken
 	// to answer its range directly has been made slower, not faster.
 	DefaultRangeFillCollapseWait = 2 * time.Second
-	DefaultWPMuPluginEnabled     = true                                  // Enable mu-plugin management by default
-	DefaultWPMuPluginDir         = "/var/www/html/wp-content/mu-plugins" // Default mu-plugins directory
+	// DefaultMissCollapseWait bounds a follower's wait for an ordinary page render.
+	// Longer than the range default on purpose: a follower that gives up early
+	// joins the same PHP queue the leader is already waiting in, so under load an
+	// early fallback is slower than waiting, and it adds a duplicate render.
+	DefaultMissCollapseWait = 15 * time.Second
+	// DefaultMissCollapseMaxWaiters bounds followers queued behind one key.
+	DefaultMissCollapseMaxWaiters = 256
+	// DefaultMissCollapsePassTTL is the hit-for-pass window for uncacheable URLs.
+	DefaultMissCollapsePassTTL = 30 * time.Second
+	DefaultWPMuPluginEnabled   = true                                  // Enable mu-plugin management by default
+	DefaultWPMuPluginDir       = "/var/www/html/wp-content/mu-plugins" // Default mu-plugins directory
 )
 
 func (s *Sidekick) Provision(ctx caddy.Context) error {
@@ -1019,6 +1100,44 @@ func (s *Sidekick) Provision(ctx caddy.Context) error {
 		zap.String("max_size", humanizeBytes(s.RangeFillMaxSize)),
 		zap.Duration("collapse_wait", time.Duration(s.RangeFillCollapseWait)))
 
+	// Ordinary miss collapsing: enabled unless explicitly disabled.
+	if s.MissCollapse == nil {
+		enabled := true
+		if envVal := os.Getenv("SIDEKICK_MISS_COLLAPSE"); envVal != "" {
+			if b, err := strconv.ParseBool(envVal); err == nil {
+				enabled = b
+			}
+		}
+		s.MissCollapse = &enabled
+	}
+	if s.MissCollapseWait <= 0 {
+		s.MissCollapseWait = caddy.Duration(DefaultMissCollapseWait)
+	}
+	if s.MissCollapseMaxWaiters <= 0 {
+		s.MissCollapseMaxWaiters = DefaultMissCollapseMaxWaiters
+	}
+	if s.MissCollapsePassTTL == 0 {
+		s.MissCollapsePassTTL = caddy.Duration(DefaultMissCollapsePassTTL)
+	}
+	s.passMarks = newPassMarker(DefaultPassMarkerMax)
+
+	// Two-tier write-through: disabled unless explicitly enabled.
+	if s.CacheDiskWriteThrough == nil {
+		enabled := false
+		if envVal := os.Getenv("SIDEKICK_CACHE_DISK_WRITE_THROUGH"); envVal != "" {
+			if b, err := strconv.ParseBool(envVal); err == nil {
+				enabled = b
+			}
+		}
+		s.CacheDiskWriteThrough = &enabled
+	}
+	s.logger.Debug("Miss collapse and tiering configured",
+		zap.Bool("miss_collapse", s.missCollapseEnabled()),
+		zap.Duration("miss_collapse_wait", time.Duration(s.MissCollapseWait)),
+		zap.Int("miss_collapse_max_waiters", s.MissCollapseMaxWaiters),
+		zap.Duration("miss_collapse_pass_ttl", time.Duration(s.MissCollapsePassTTL)),
+		zap.Bool("cache_disk_write_through", *s.CacheDiskWriteThrough))
+
 	// Load WP mu-plugin configuration
 	// If not set by Caddyfile (which sets defaults in UnmarshalCaddyfile), set defaults
 	if s.WPMuPluginDir == "" {
@@ -1286,6 +1405,13 @@ func (s *Sidekick) Provision(ctx caddy.Context) error {
 	s.Storage = NewStorage(s.CacheDir, s.CacheTTL, int(s.CacheMemoryItemMaxSize), memMaxSize, memMaxCount,
 		int(s.CacheDiskItemMaxSize), diskMaxSize, diskMaxCount, s.logger)
 	s.Storage.SetCompressMaxSize(int(s.CompressMaxSize))
+	if *s.CacheDiskWriteThrough {
+		if diskMaxSize == 0 || diskMaxCount == 0 {
+			s.logger.Warn("cache_disk_write_through has no effect while the disk tier is disabled")
+		} else {
+			s.Storage.SetWriteThrough(true, DefaultPersistConcurrency)
+		}
+	}
 	s.logger.Debug("Compression ceiling configured",
 		zap.String("compress_max_size", humanizeBytes(s.CompressMaxSize)))
 
@@ -1328,6 +1454,13 @@ func (Sidekick) CaddyModule() caddy.ModuleInfo {
 
 // ServeHTTP implements the caddy.Handler interface.
 func (s *Sidekick) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+	return s.serve(w, r, next, defaultMissCollapseBudget)
+}
+
+// serve handles one request. collapseBudget is how many more times this request may
+// wait behind another request's in-flight miss; collapsed followers re-enter here
+// with a smaller budget so a chain of waits is always bounded.
+func (s *Sidekick) serve(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler, collapseBudget int) error {
 	startTime := time.Now()
 	s.logger.Debug("HTTP Version", zap.String("Version", r.Proto))
 
@@ -1548,18 +1681,39 @@ func (s *Sidekick) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyh
 		return s.serveBypass(w, r, next, keyDimensions, cacheStateBypassQuery, "query_readonly", startTime)
 	}
 
-	// Register (or join) the in-flight fetch for this key.
-	fill, isLeader := s.syncHandler.acquireFill(cacheKey)
-
 	isRangeFill := s.rangeFillEnabled() && r.Header.Get("Range") != ""
 
-	// Best-effort request collapsing, deliberately scoped to range fills. A range
-	// fill reads the WHOLE object upstream, so N concurrent cold requests for one
-	// video would otherwise mean N full reads and N temp files. Ordinary misses are
-	// cheap and are left alone.
+	// Ordinary (non-range) misses are collapsed too: for WordPress a miss is a full
+	// PHP render, not a cheap file read. See collapse.go.
+	collapseMiss := s.missCollapseEnabled() && r.Header.Get("Range") == ""
+
+	// Register (or join) the in-flight fetch for this key.
+	var fill *inflightFill
+	var isLeader bool
+	if collapseMiss && s.passMarks.active(cacheKey) {
+		// Hit-for-pass: this URL recently produced an uncacheable response, so
+		// do not make concurrent requests for it queue behind each other.
+		metrics.RecordMissCollapse("pass_skipped")
+		fill, isLeader = newPrivateFill(), true
+	} else {
+		fill, isLeader = s.syncHandler.acquireFill(cacheKey)
+	}
+
+	// Range fills read the WHOLE object upstream, so N concurrent cold requests
+	// for one video would otherwise mean N full reads and N temp files.
 	if isRangeFill && !isLeader {
 		return s.awaitFill(w, r, next, fill, cacheKey, keyDimensions, metrics, startTime)
 	}
+
+	if collapseMiss && !isLeader {
+		if collapseBudget > 0 {
+			return s.awaitMissFill(w, r, next, fill, metrics, collapseBudget)
+		}
+		// Out of budget: render independently, without sharing the current
+		// leader's store-once or waking its followers.
+		fill, isLeader = newPrivateFill(), true
+	}
+	publishOutcome := collapseMiss && isLeader
 
 	// Create custom writer to capture response
 	buf := s.bufferPool.Get().(*bytes.Buffer)
@@ -1574,6 +1728,10 @@ func (s *Sidekick) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyh
 			s.logger.Error("Error closing response writer", zap.Error(err))
 		}
 		s.bufferPool.Put(buf)
+		if publishOutcome {
+			s.publishFillOutcome(fill, cacheKey, nw, metrics)
+			metrics.RecordMissCollapse("leader")
+		}
 		// Release only after the store has completed, so a follower woken by this
 		// finds the entry actually present. The previous implementation deleted the
 		// record immediately in a goroutine, which made it useless for coordination.
@@ -1755,8 +1913,19 @@ func (s *Sidekick) handlePurgeRequest(w http.ResponseWriter, r *http.Request, st
 	s.syncHandler.cacheMu.Lock()
 	defer s.syncHandler.cacheMu.Unlock()
 
+	// "/*" matches every stored entry (each one records a path starting with "/"),
+	// so it is a full flush. Doing it as one would otherwise mean a metadata scan
+	// and a per-entry delete across the whole cache, under this lock.
+	purgeAll := len(purgeRequest.Paths) == 0
+	for _, p := range purgeRequest.Paths {
+		if strings.TrimSpace(p) == "/*" {
+			purgeAll = true
+			break
+		}
+	}
+
 	// If no paths specified or empty body, purge everything
-	if len(purgeRequest.Paths) == 0 {
+	if purgeAll {
 		s.logger.Debug("sidekick - purge all cache")
 		err := storage.Flush()
 		if err != nil {
@@ -1769,9 +1938,10 @@ func (s *Sidekick) handlePurgeRequest(w http.ResponseWriter, r *http.Request, st
 		for _, path := range purgeRequest.Paths {
 			s.logger.Debug("sidekick - purge specific path", zap.String("path", path))
 
-			// Get all cache keys
+			// Get all cache keys. With a write-through disk tier most keys are in
+			// both lists, so dedupe before checking each one.
 			cacheList := storage.List()
-			allKeys := append(cacheList["mem"], cacheList["disk"]...)
+			allKeys := dedupeKeys(cacheList["mem"], cacheList["disk"])
 
 			s.logger.Debug("sidekick - total cache keys",
 				zap.Int("memory_keys", len(cacheList["mem"])),
@@ -1807,10 +1977,11 @@ func (s *Sidekick) handlePurgeRequest(w http.ResponseWriter, r *http.Request, st
 				// Get metadata without loading the full content
 				var meta *Metadata
 
-				// Check memory cache first
+				// Check memory cache first. Peek, not Get: a purge scan must not
+				// reorder the LRU and make every entry look recently used.
 				memCache := storage.GetMemCache()
 				if memCache != nil {
-					if cacheItem, ok := memCache.Get(key); ok && cacheItem != nil && (*cacheItem).Metadata != nil {
+					if cacheItem, ok := memCache.Peek(key); ok && cacheItem != nil && (*cacheItem).Metadata != nil {
 						meta = (*cacheItem).Metadata
 						s.logger.Debug("sidekick - found metadata in memory",
 							zap.String("key", key),
@@ -1818,11 +1989,23 @@ func (s *Sidekick) handlePurgeRequest(w http.ResponseWriter, r *http.Request, st
 					}
 				}
 
-				// If not in memory, check disk cache metadata
+				// Then the disk index, which already holds each entry's path in
+				// memory (recorded at store time and by LoadIndex). Reading
+				// metadata.json per key is only the fallback for entries without
+				// one; doing it for every disk key made a single-path purge read
+				// the whole cache from disk.
+				if meta == nil {
+					if diskCache := storage.GetDiskCache(); diskCache != nil {
+						if item, ok := diskCache.Peek(key); ok && item.Metadata != nil && item.Metadata.Path != "" {
+							meta = item.Metadata
+						}
+					}
+				}
+
 				if meta == nil {
 					diskCache := storage.GetDiskCache()
 					if diskCache != nil {
-						if item, err := diskCache.Get(key); err == nil && item != nil {
+						if item, ok := diskCache.Peek(key); ok {
 							// Load just the metadata
 							metaPath := filepath.Join(item.Path, "metadata.json")
 							tempMeta := &Metadata{}
@@ -1889,6 +2072,26 @@ func (s *Sidekick) handlePurgeRequest(w http.ResponseWriter, r *http.Request, st
 		s.logger.Error("Error writing purge response", zap.Error(err))
 	}
 	return nil
+}
+
+// dedupeKeys concatenates key lists, dropping repeats while keeping first-seen order.
+func dedupeKeys(lists ...[]string) []string {
+	n := 0
+	for _, l := range lists {
+		n += len(l)
+	}
+	seen := make(map[string]struct{}, n)
+	out := make([]string, 0, n)
+	for _, l := range lists {
+		for _, k := range l {
+			if _, ok := seen[k]; ok {
+				continue
+			}
+			seen[k] = struct{}{}
+			out = append(out, k)
+		}
+	}
+	return out
 }
 
 // shouldBypass reports whether a request skips the cache, and WHY.
@@ -2456,7 +2659,9 @@ func (s *Sidekick) applyCachedHeaders(hdr http.Header, cacheMeta *Metadata, dims
 		// Skip headers we manage directly
 		if kv[0] == "Content-Encoding" || kv[0] == "Content-Length" ||
 			kv[0] == "Cache-Control" || kv[0] == "Age" || kv[0] == "Pragma" ||
-			kv[0] == "Vary" {
+			kv[0] == "Vary" || kv[0] == "X-Compression-Type" {
+			// X-Compression-Type is the disk tier's internal storage marker,
+			// not a response header.
 			continue
 		}
 		hdr.Set(kv[0], kv[1])

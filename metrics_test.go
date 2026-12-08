@@ -341,7 +341,7 @@ func TestStartMetricsUpdaterUsesTheMostRecentStorage(t *testing.T) {
 	live := NewStorage(t.TempDir(), 3600, 512*1024, 1024*1024, 100, 1024*1024, 10*1024*1024, 1000, logger)
 
 	// The live storage holds something; the stale one never will.
-	if err := live.storeInMemory("/a-cached-page", make([]byte, 4096), &Metadata{}); err != nil {
+	if _, err := live.storeInMemory("/a-cached-page", make([]byte, 4096), &Metadata{}); err != nil {
 		t.Fatalf("failed to seed the live cache: %v", err)
 	}
 
