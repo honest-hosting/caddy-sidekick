@@ -63,6 +63,9 @@ All environment variables use the `SIDEKICK_` prefix for namespace isolation:
 | `SIDEKICK_CACHE_KEY_QUERIES` | Query parameters that vary the cache key (comma-separated; trailing `*` for a prefix, bare `*` for all). A request with a parameter that is neither keyed nor ignored is **not cached**; see [Query Parameters](#query-parameters) | WordPress core query vars, `ver`, `v`, `utm_*`, `gad_*`, `mc_cid` |
 | `SIDEKICK_CACHE_IGNORE_QUERIES` | Per-click tracking IDs left out of the cache key (comma-separated) | `gclid`, `fbclid`, `msclkid`, … (see [Query Parameters](#query-parameters)) |
 | `SIDEKICK_CACHE_KEY_COOKIES` | Cookies to include in cache key (comma-separated, supports wildcards with `*`) | `wordpress_logged_in_*,wordpress_sec_*,wp-settings-*` |
+| `SIDEKICK_RESPECT_VARY` | Let origin responses split the cache per URL (`X-Sidekick-Vary`, and `Vary` for `SIDEKICK_VARY_HEADERS`); see [Respecting Vary](#respecting-vary) | `true` |
+| `SIDEKICK_VARY_HEADERS` | Request headers for which a standard `Vary` response header splits the cache (comma-separated) | _(empty)_ |
+| `SIDEKICK_VARY_CDN_NO_STORE` | Add `CDN-Cache-Control: no-store` / `Cloudflare-CDN-Cache-Control: no-store` to varied responses | `true` |
 | `SIDEKICK_WP_MU_PLUGIN_ENABLED` | Enable automatic WordPress mu-plugin management | `true` |
 | `SIDEKICK_WP_MU_PLUGIN_DIR` | Directory for WordPress mu-plugins | `/var/www/html/wp-content/mu-plugins` |
 
@@ -204,6 +207,11 @@ example.com {
         cache_key_headers Accept-Language      # Default: Accept-Encoding
         cache_key_cookies session_id user_*    # Default: wordpress_logged_in_*,wordpress_sec_*,wp-settings-*
                                                 # Supports wildcards with * for prefix matching
+        
+        # Per-URL variants declared by the origin (see "Respecting Vary").
+        respect_vary true                       # Default: true (X-Sidekick-Vary honored)
+        vary_headers CF-IPCountry               # Default: empty (standard Vary ignored)
+        vary_cdn_no_store true                  # Default: true
         
         # WordPress mu-plugin management
         wp_mu_plugin_enabled true
@@ -443,6 +451,9 @@ Sidekick automatically manages WordPress must-use plugins when `wp_mu_plugin_ena
    - Falls back to WordPress `get_site_url()` if `SIDEKICK_PURGE_URL` is not set
    - Constructs the full purge URL as `{SIDEKICK_PURGE_URL}{SIDEKICK_PURGE_PATH}` or `{get_site_url()}{SIDEKICK_PURGE_PATH}`
 2. **Force URL Rewrite**: Ensures proper URL handling for WordPress
+3. **Vary**: Emits `X-Sidekick-Vary` from one place for cookies registered with the
+   `sidekick_vary_cookies` filter (site-wide) or `sidekick_vary_on_cookies()` (per
+   request). See [Respecting Vary](#respecting-vary).
 
 The mu-plugins are:
 - Automatically deployed on startup if not present
@@ -553,35 +564,112 @@ leaves the option explicitly empty.
 
 ### Cookie Wildcard Matching
 
-The `cache_key_cookies` option supports wildcard patterns using `*` for prefix matching:
+The `cache_key_cookies` option and `X-Sidekick-Vary` cookie declarations share the
+same name matching, using `*` for prefix matching:
 - `wordpress_logged_in_*` matches any cookie starting with `wordpress_logged_in_`
 - `session_*` matches `session_id`, `session_token`, etc.
 - Exact names (without `*`) only match that specific cookie
 
-### Respecting Vary (`respect_vary`, default `true`)
+### Respecting Vary
 
-The global cache key cannot know that one site prices pages by visitor country while
-every other site on the same server does not. With `respect_vary` the origin says so
-itself, per URL, and Sidekick stores one entry per variant:
+The global cache key applies to every URL the handler serves, so it cannot express
+that one site prices pages by visitor country or currency while every other site on
+the same server does not. Instead, the origin declares per URL what a response varies
+on, and Sidekick stores one entry per variant.
 
-- **Header variants:** a standard `Vary` response header, for example
-  `Vary: Accept-Encoding, CF-IPCountry`. `Accept-Encoding` never splits the key
-  (Sidekick negotiates encodings itself).
-- **Cookie-value variants:** `X-Sidekick-Vary: cookie=name1,cookie=name2`, the same
-  model as LiteSpeed's `X-LiteSpeed-Vary`. The entry varies on the cookie's *value*;
-  visitors without the cookie share the default variant. The header is consumed and
-  never sent downstream.
-- `Vary: Cookie` and `Vary: *` are not stored (they mean one copy per session).
+| Option | Env | Default | Effect |
+|---|---|---|---|
+| `respect_vary` | `SIDEKICK_RESPECT_VARY` | `true` | Single off switch for everything in this section |
+| `vary_headers` | `SIDEKICK_VARY_HEADERS` | _(empty)_ | Request headers for which a standard `Vary` splits the cache |
+| `vary_cdn_no_store` | `SIDEKICK_VARY_CDN_NO_STORE` | `true` | Withhold varied responses from CDNs |
 
-The spec is learned from the first response for a URL and kept in a bounded in-memory
-index (`vary_index_max`, default 100000). After a restart the first request for a URL
-misses and the spec is learned again. Purging a path removes every variant.
+**Cookie-value variants (`X-Sidekick-Vary`, on by default).** A response header
+`X-Sidekick-Vary: cookie=name1,cookie=prefix_*` varies the entry on the *value* of
+those cookies. Visitors without the cookie share one default variant (an absent
+cookie is distinct from an empty one). The header is consumed and never sent
+downstream. Nothing sends it by accident, so enabling it changes nothing for existing
+sites. The syntax follows LiteSpeed's `X-LiteSpeed-Vary`, but only the `cookie=` form
+is supported: server-computed values such as `value=ismobile` are out of scope and
+ignored.
 
-`vary_cdn_no_store` (default `true`) adds `CDN-Cache-Control: no-store` and
-`Cloudflare-CDN-Cache-Control: no-store` to varied responses, because most CDNs ignore
-`Vary` on HTML and would hand one variant to everyone. Browsers and Sidekick still
-cache them per variant. Set `respect_vary false` (or `SIDEKICK_RESPECT_VARY=false`)
-for the previous behavior.
+**Header variants (`vary_headers`, opt-in per header).** A standard `Vary` response
+header splits the cache only for the headers listed, for example
+`vary_headers CF-IPCountry`. Every other `Vary` token, including `Cookie` and `*`,
+keeps the previous behavior: it neither splits the key nor bypasses the cache, and the
+downstream `Vary` is rewritten by Sidekick. This keeps a theme or plugin that sends
+`Vary: User-Agent` from fragmenting the cache into one copy per browser. Header
+values are keyed raw, so only list headers whose values are bounded and trustworthy:
+`CF-IPCountry` is only safe when every request really arrives through Cloudflare;
+otherwise any client can create a new variant per request. `Accept-Encoding` (which
+Sidekick negotiates itself), `Cookie` and `*` cannot be listed.
+
+#### The `X-Sidekick-Vary` contract
+
+Sidekick keeps the **last** declaration it saw for a URL, as HTTP caches do with
+`Vary`. Therefore:
+
+- The origin must send the declaration on **every** response for a URL that varies,
+  including responses to visitors who do not have the cookie. If one response omits
+  it, the URL resets to unvaried and that response is then served to cookie holders
+  too.
+- A declaration must depend on what the page **is** (for example `is_woocommerce()`),
+  never on whether this visitor has the cookie.
+
+The bundled **Vary** mu-plugin emits the header from one place (see
+[WordPress mu-plugins](#wordpress-mu-plugins)):
+
+```php
+// Site-wide: every page varies on the currency cookie.
+add_filter('sidekick_vary_cookies', function ($cookies) {
+    $cookies[] = 'aelia_cs_selected_currency';
+    return $cookies;
+});
+
+// Per page type: decided from the page, before output starts.
+add_action('template_redirect', function () {
+    if (function_exists('is_woocommerce') && is_woocommerce()) {
+        sidekick_vary_on_cookies(['woocommerce_currency']);
+    }
+});
+```
+
+#### Choosing between `cache_key_cookies` and `X-Sidekick-Vary`
+
+| | `cache_key_cookies` | `X-Sidekick-Vary: cookie=` |
+|---|---|---|
+| Declared by | config | the origin, per response |
+| Scope | every URL | per URL |
+| Downstream | `private, no-store` | public; CDN `no-store` |
+| Name matching | exact or `prefix*` | exact or `prefix*` |
+
+- **Session and identity cookies** (logins, carts, anything that makes the page
+  specific to one visitor) belong in `cache_key_cookies`, so responses are never
+  shared downstream.
+- **Shared preference cookies** (currency, region, language) belong in
+  `X-Sidekick-Vary`: every visitor with the same value gets the same page, so the
+  response stays cacheable by browsers and by Sidekick.
+
+#### How variants are stored
+
+A varied URL stores a small **vary marker** under its base key (host, path, keyed
+query, configured headers and cookies) instead of a response, and each response
+under a variant key derived from the base key plus the declared header and cookie
+names and values. A lookup that finds a marker re-keys to the request's variant. A
+base key holds either the response or the marker, never both; an unvaried response
+replaces the marker.
+
+The marker is an ordinary cache entry, so it has the same TTL, eviction, persistence
+across restarts, purge and flush as the variants it describes, and it appears in the
+cache listing. Purging a path removes the marker and every variant. If a marker is
+evicted or expires before its variants, the next request misses and relearns it;
+the orphaned variants age out normally.
+
+`vary_cdn_no_store` adds `CDN-Cache-Control: no-store` and
+`Cloudflare-CDN-Cache-Control: no-store` to varied responses (including bypassed
+ones), because most CDNs ignore `Vary` on HTML and would hand one variant to everyone.
+Browsers and Sidekick still cache them per variant. Set `respect_vary false` (or
+`SIDEKICK_RESPECT_VARY=false`) for the previous behavior; `X-Sidekick-Vary` is still
+stripped from responses.
 
 ## Range Requests
 

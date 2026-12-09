@@ -116,18 +116,19 @@ type Sidekick struct {
 	CacheIgnoreQueries []string `json:"cache_ignore_queries"`
 	CacheKeyCookies    []string `json:"cache_key_cookies,omitempty"`
 
-	// RespectVary makes the origin's Vary response header (and the
-	// X-Sidekick-Vary cookie declaration) split the cache per URL, instead of
-	// requiring every possible dimension in the global cache key. Defaults to
-	// enabled; a pointer for the same reason as RangeFill.
+	// RespectVary lets origin responses split the cache per URL: X-Sidekick-Vary
+	// cookie declarations, and standard Vary for the headers in VaryHeaders. It is
+	// the single off switch for both. Defaults to enabled; a pointer for the same
+	// reason as RangeFill.
 	RespectVary *bool `json:"respect_vary,omitempty"`
+	// VaryHeaders lists the request headers for which a standard Vary response
+	// header splits the cache. Empty by default: unlisted Vary tokens keep the
+	// previous behavior, so an origin's Vary: User-Agent cannot fragment the cache.
+	VaryHeaders []string `json:"vary_headers,omitempty"`
 	// VaryCDNNoStore withholds varied responses from shared CDNs via
 	// CDN-Cache-Control/Cloudflare-CDN-Cache-Control: no-store, because most CDNs
 	// ignore Vary on HTML and would merge the variants. Defaults to enabled.
 	VaryCDNNoStore *bool `json:"vary_cdn_no_store,omitempty"`
-	// VaryIndexMax bounds how many URLs may carry a learned vary spec.
-	VaryIndexMax int `json:"vary_index_max,omitempty"`
-	varyIdx      *varyIndex
 
 	pathRx           *regexp.Regexp
 	staticAssetRx    *regexp.Regexp
@@ -474,12 +475,16 @@ func (s *Sidekick) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				}
 				s.VaryCDNNoStore = &b
 
-			case "vary_index_max":
-				n, err := strconv.Atoi(value)
-				if err != nil || n <= 0 {
-					return d.Errf("vary_index_max must be a positive integer")
+			case "vary_headers":
+				names := strings.Split(value, ",")
+				for d.NextArg() {
+					names = append(names, strings.Split(d.Val(), ",")...)
 				}
-				s.VaryIndexMax = n
+				headers, err := normalizeVaryHeaders(names)
+				if err != nil {
+					return d.Err(err.Error())
+				}
+				s.VaryHeaders = headers
 
 			case "range_fill_max_size":
 				size, err := parseSize(value)
@@ -1039,9 +1044,27 @@ func (s *Sidekick) Provision(ctx caddy.Context) error {
 	}
 	if s.VaryCDNNoStore == nil {
 		enabled := true
+		if envVal := os.Getenv("SIDEKICK_VARY_CDN_NO_STORE"); envVal != "" {
+			if b, err := strconv.ParseBool(envVal); err == nil {
+				enabled = b
+			}
+		}
 		s.VaryCDNNoStore = &enabled
 	}
-	s.varyIdx = newVaryIndex(s.VaryIndexMax)
+	if s.VaryHeaders == nil {
+		if envVal := os.Getenv("SIDEKICK_VARY_HEADERS"); envVal != "" {
+			s.VaryHeaders = strings.Split(envVal, ",")
+		}
+	}
+	varyHeaders, err := normalizeVaryHeaders(s.VaryHeaders)
+	if err != nil {
+		return err
+	}
+	s.VaryHeaders = varyHeaders
+	s.logger.Debug("Vary support configured",
+		zap.Bool("respect_vary", s.respectVaryEnabled()),
+		zap.Strings("vary_headers", s.VaryHeaders),
+		zap.Bool("vary_cdn_no_store", s.varyCDNNoStoreEnabled()))
 
 	// A fill larger than what the cache would ever accept is wasted work, so the
 	// disk item ceiling is the natural default.
@@ -1436,6 +1459,12 @@ func (s *Sidekick) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyh
 	cacheData, cacheMeta, err := storage.Get(cacheKey)
 	s.syncHandler.cacheMu.RUnlock()
 
+	// A vary marker that appeared after lookupKey (a concurrent store), or one left
+	// on disk while respect_vary is off, is not a response: treat it as a miss.
+	if err == nil && cacheMeta.isVaryMarker() {
+		err = ErrCacheNotFound
+	}
+
 	if err == nil {
 		// Cache HIT
 
@@ -1675,7 +1704,7 @@ func (s *Sidekick) awaitFill(w http.ResponseWriter, r *http.Request, next caddyh
 
 		// Serve the range from what the leader stored, subject to the same
 		// preconditions as an ordinary range hit.
-		if err == nil && cacheMeta != nil && cacheMeta.StateCode == http.StatusOK {
+		if err == nil && cacheMeta != nil && !cacheMeta.isVaryMarker() && cacheMeta.StateCode == http.StatusOK {
 			enc := cacheMeta.HeaderValue("Content-Encoding")
 			if enc == "" || enc == "identity" {
 				hdr := w.Header()
@@ -2244,12 +2273,11 @@ type keyDims struct {
 	// the request, meaning the cache key — and therefore the response — is
 	// specific to that cookie value.
 	Cookies bool
-	// Vary is what the origin declared this URL varies on (learned from its
-	// response). Such a response is shared among visitors with the same values,
-	// so it is not private, but CDNs that cannot key on it must not store it.
+	// Vary is what the origin declared this URL varies on (from its response, or
+	// the URL's vary marker on a hit). Such a response is shared among visitors
+	// with the same values, so it is not private, but CDNs that cannot key on it
+	// must not store it.
 	Vary varySpec
-	// Passthrough holds origin Vary tokens Sidekick cannot key on (Cookie, *).
-	Passthrough []string
 }
 
 // rangeFillEnabled reports whether range-fill is active. A nil RangeFill means the
@@ -2290,20 +2318,13 @@ func (s *Sidekick) computeKeyDims(r *http.Request) keyDims {
 		return dims
 	}
 
+	cookies := r.Cookies()
 	for _, cookiePattern := range s.CacheKeyCookies {
-		if strings.Contains(cookiePattern, "*") {
-			prefix := strings.TrimSuffix(cookiePattern, "*")
-			for _, cookie := range r.Cookies() {
-				if strings.HasPrefix(cookie.Name, prefix) {
-					dims.Cookies = true
-					break
-				}
+		for _, cookie := range cookies {
+			if cookieMatches(cookiePattern, cookie.Name) {
+				dims.Cookies = true
+				return dims
 			}
-		} else if _, err := r.Cookie(cookiePattern); err == nil {
-			dims.Cookies = true
-		}
-		if dims.Cookies {
-			break
 		}
 	}
 
@@ -2364,22 +2385,17 @@ func (s *Sidekick) buildCacheKeyFor(r *http.Request, qc queryClass) (string, key
 	// static assets — see computeKeyDims — so those keys are cookie-free and the
 	// resulting entry can be shared by every visitor.
 	if dims.Cookies {
+		cookies := r.Cookies()
 		for _, cookiePattern := range s.CacheKeyCookies {
-			// Check if pattern contains wildcard
-			if strings.Contains(cookiePattern, "*") {
-				// Convert wildcard to prefix matching
-				prefix := strings.TrimSuffix(cookiePattern, "*")
-				for _, cookie := range r.Cookies() {
-					if strings.HasPrefix(cookie.Name, prefix) {
-						field(cookie.Name)
-						field(cookie.Value)
-					}
-				}
-			} else {
-				// Exact match
-				if cookie, err := r.Cookie(cookiePattern); err == nil {
-					field(cookiePattern)
+			// A trailing * matches by prefix (every matching cookie), anything else
+			// exactly (the first cookie of that name, as r.Cookie would).
+			for _, cookie := range cookies {
+				if cookieMatches(cookiePattern, cookie.Name) {
+					field(cookie.Name)
 					field(cookie.Value)
+					if !strings.HasSuffix(cookiePattern, "*") {
+						break
+					}
 				}
 			}
 		}
@@ -2463,7 +2479,7 @@ func (s *Sidekick) tryServeStreamed(w http.ResponseWriter, r *http.Request, cach
 	}
 
 	enc := cacheMeta.HeaderValue("Content-Encoding")
-	if cacheMeta.StateCode != http.StatusOK || (enc != "" && enc != "identity") {
+	if cacheMeta.isVaryMarker() || cacheMeta.StateCode != http.StatusOK || (enc != "" && enc != "identity") {
 		_ = reader.Close()
 		return false, nil
 	}
@@ -2700,18 +2716,15 @@ func (s *Sidekick) applyDownstreamCacheHeaders(hdr http.Header, dims keyDims, st
 			vary = append(vary, h)
 		}
 	}
-	if dims.Cookies || len(dims.Vary.Cookies) > 0 || slices.Contains(dims.Passthrough, "Cookie") {
+	if dims.Cookies || len(dims.Vary.Cookies) > 0 {
 		vary = append(vary, "Cookie")
-	}
-	if slices.Contains(dims.Passthrough, "*") {
-		vary = []string{"*"}
 	}
 	hdr.Set("Vary", strings.Join(vary, ", "))
 
 	// Most CDNs (Cloudflare included) ignore Vary on HTML and would hand one
 	// variant to everyone. A varied response therefore stays out of shared CDN
 	// caches; browsers and Sidekick still cache it per variant.
-	if (!dims.Vary.empty() || len(dims.Passthrough) > 0) && s.varyCDNNoStoreEnabled() {
+	if !dims.Vary.empty() && s.varyCDNNoStoreEnabled() {
 		hdr.Set("CDN-Cache-Control", "no-store")
 		hdr.Set("Cloudflare-CDN-Cache-Control", "no-store")
 	}

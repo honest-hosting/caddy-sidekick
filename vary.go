@@ -7,99 +7,153 @@ import (
 	"net/textproto"
 	"slices"
 	"strings"
-	"sync"
 )
 
 // VaryCookieHeader is the response header an application uses to declare that a
-// response varies on the VALUE of named cookies, following LiteSpeed's
-// X-LiteSpeed-Vary convention: "cookie=name1,cookie=name2". Standard Vary can only
-// name the whole Cookie header, which would split the cache per session.
+// response varies on the VALUE of named cookies: "cookie=name1,cookie=prefix_*".
+// Standard Vary can only name the whole Cookie header, which would split the cache
+// per session. The syntax follows LiteSpeed's X-LiteSpeed-Vary, but only the
+// cookie= form is supported; server-computed values (value=ismobile) are ignored.
 //
 // The header is consumed here and never sent downstream.
 const VaryCookieHeader = "X-Sidekick-Vary"
 
-// DefaultVaryIndexMax bounds how many URLs may have a learned vary spec.
-const DefaultVaryIndexMax = 100000
-
 // varySpec is what an origin response declared it varies on, beyond the
 // dimensions Sidekick always keys on (host, path, configured query/headers/cookies)
 // and Accept-Encoding, which Sidekick negotiates itself.
+//
+// A non-empty spec is persisted as a vary marker: an entry stored under the URL's
+// base key in place of a response (see Metadata.Vary). Lookups that find a marker
+// re-key to the request's variant, so the spec shares the TTL, eviction, purge,
+// flush and persistence of every other entry.
 type varySpec struct {
-	Headers []string // canonical MIME header names, sorted, unique
-	Cookies []string // cookie names, sorted, unique
+	// Headers holds canonical request header names from vary_headers, sorted.
+	Headers []string `json:"h,omitempty"`
+	// Cookies holds cookie names or "prefix*" patterns, sorted.
+	Cookies []string `json:"c,omitempty"`
 }
 
 func (v varySpec) empty() bool { return len(v.Headers) == 0 && len(v.Cookies) == 0 }
 
 // variantKey derives the storage key of this request's variant from the base key.
-// An absent header or cookie is encoded distinctly from an empty value.
+// Names are hashed with their values, and an absent header or cookie is encoded
+// distinctly from an empty value.
 func (v varySpec) variantKey(base string, r *http.Request) string {
 	h := md5.New()
-	h.Write([]byte(base))
-	h.Write([]byte{0, 'v'})
+	field := func(tag byte, s string) {
+		_, _ = fmt.Fprintf(h, "%c%d:%s", tag, len(s), s)
+	}
+	field('b', base)
 	for _, name := range v.Headers {
-		h.Write([]byte{0, 'h'})
-		h.Write([]byte(name))
+		field('h', name)
 		if values, ok := r.Header[name]; ok {
-			h.Write([]byte{'='})
-			h.Write([]byte(strings.TrimSpace(strings.Join(values, ","))))
+			field('=', strings.TrimSpace(strings.Join(values, ",")))
 		}
 	}
-	for _, name := range v.Cookies {
-		h.Write([]byte{0, 'c'})
-		h.Write([]byte(name))
-		if c, err := r.Cookie(name); err == nil {
-			h.Write([]byte{'='})
-			h.Write([]byte(c.Value))
+	if len(v.Cookies) > 0 {
+		cookies := r.Cookies()
+		for _, pattern := range v.Cookies {
+			field('c', pattern)
+			// Every matching cookie, in a stable order, so header order on the
+			// request cannot split the variant.
+			matched := make([][2]string, 0, 1)
+			for _, c := range cookies {
+				if cookieMatches(pattern, c.Name) {
+					matched = append(matched, [2]string{c.Name, c.Value})
+				}
+			}
+			slices.SortFunc(matched, func(a, b [2]string) int {
+				if c := strings.Compare(a[0], b[0]); c != 0 {
+					return c
+				}
+				return strings.Compare(a[1], b[1])
+			})
+			for _, m := range matched {
+				field('n', m[0])
+				field('=', m[1])
+			}
 		}
 	}
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
-// varyDecision is the outcome of reading an origin response's vary declarations.
-type varyDecision struct {
-	spec varySpec
-	// passthrough holds Vary tokens Sidekick cannot key on (Cookie, *). Such a
-	// response is not stored, and the tokens are kept in the downstream Vary so
-	// other caches see the origin's statement.
-	passthrough []string
+// cookieMatches applies the cookie name matching shared by cache_key_cookies and
+// X-Sidekick-Vary: a trailing "*" matches by prefix, anything else exactly.
+func cookieMatches(pattern, name string) bool {
+	if prefix, ok := strings.CutSuffix(pattern, "*"); ok {
+		return strings.HasPrefix(name, prefix)
+	}
+	return pattern == name
 }
 
-func (d varyDecision) uncacheable() bool { return len(d.passthrough) > 0 }
-
-// parseResponseVary reads Vary and X-Sidekick-Vary from an origin response.
-func parseResponseVary(hdr http.Header) varyDecision {
-	var d varyDecision
-	for _, line := range hdr.Values("Vary") {
-		for _, token := range strings.Split(line, ",") {
-			token = strings.TrimSpace(token)
-			switch {
-			case token == "":
-			case token == "*":
-				d.passthrough = appendUnique(d.passthrough, "*")
-			case strings.EqualFold(token, "Accept-Encoding"):
-				// Negotiated by Sidekick itself (it stores one representation and
-				// encodes per client), so it never splits the key.
-			case strings.EqualFold(token, "Cookie"):
-				d.passthrough = appendUnique(d.passthrough, "Cookie")
-			case validToken(token):
-				d.spec.Headers = appendUnique(d.spec.Headers, textproto.CanonicalMIMEHeaderKey(token))
+// parseResponseVary reads the vary declarations of an origin response.
+//
+// Standard Vary tokens are honored only for headers in allowed (vary_headers).
+// Everything else keeps the pre-Vary behavior: it does not split the key and the
+// downstream Vary is rewritten by applyDownstreamCacheHeaders. Accept-Encoding,
+// Cookie and * are never keyed, even if listed.
+//
+// X-Sidekick-Vary cookie declarations are always honored: nothing emits that header
+// by accident.
+func parseResponseVary(hdr http.Header, allowed []string) varySpec {
+	var v varySpec
+	if len(allowed) > 0 {
+		for _, line := range hdr.Values("Vary") {
+			for _, tok := range strings.Split(line, ",") {
+				token := tok
+				token = strings.TrimSpace(token)
+				if !validToken(token) {
+					continue
+				}
+				name := textproto.CanonicalMIMEHeaderKey(token)
+				if slices.Contains(allowed, name) && !unkeyableVaryHeader(name) {
+					v.Headers = appendUnique(v.Headers, name)
+				}
 			}
 		}
 	}
 	for _, line := range hdr.Values(VaryCookieHeader) {
 		for _, item := range strings.Split(line, ",") {
-			name, value, ok := strings.Cut(strings.TrimSpace(item), "=")
-			if ok && strings.EqualFold(strings.TrimSpace(name), "cookie") {
-				if value = strings.TrimSpace(value); validToken(value) {
-					d.spec.Cookies = appendUnique(d.spec.Cookies, value)
-				}
+			key, value, ok := strings.Cut(strings.TrimSpace(item), "=")
+			if !ok || !strings.EqualFold(strings.TrimSpace(key), "cookie") {
+				continue
+			}
+			if value = strings.TrimSpace(value); validCookiePattern(value) {
+				v.Cookies = appendUnique(v.Cookies, value)
 			}
 		}
 	}
-	slices.Sort(d.spec.Headers)
-	slices.Sort(d.spec.Cookies)
-	return d
+	slices.Sort(v.Headers)
+	slices.Sort(v.Cookies)
+	return v
+}
+
+// unkeyableVaryHeader reports Vary tokens Sidekick never keys on: Accept-Encoding is
+// negotiated by Sidekick itself (it stores one representation and encodes per
+// client), and Cookie / * would mean one entry per session.
+func unkeyableVaryHeader(name string) bool {
+	return name == "Accept-Encoding" || name == "Cookie" || name == "*"
+}
+
+// normalizeVaryHeaders canonicalizes the vary_headers option and rejects entries
+// that can never be keyed.
+func normalizeVaryHeaders(names []string) ([]string, error) {
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		n = strings.TrimSpace(n)
+		if n == "" {
+			continue
+		}
+		if n == "*" || !validToken(n) {
+			return nil, fmt.Errorf("vary_headers: %q is not a header name", n)
+		}
+		name := textproto.CanonicalMIMEHeaderKey(n)
+		if unkeyableVaryHeader(name) {
+			return nil, fmt.Errorf("vary_headers: %s cannot be listed (Accept-Encoding is negotiated by Sidekick; use cache_key_cookies or X-Sidekick-Vary for cookies)", name)
+		}
+		out = appendUnique(out, name)
+	}
+	return out, nil
 }
 
 func appendUnique(list []string, v string) []string {
@@ -123,51 +177,23 @@ func validToken(s string) bool {
 	return true
 }
 
-// varyIndex remembers, per base key, the vary spec its responses declared, so a
-// later request can be looked up under the right variant key. It is a bounded
-// in-memory hint: after a restart the first request for a URL misses and the spec
-// is learned again from the origin's response.
-type varyIndex struct {
-	mu      sync.RWMutex
-	entries map[string]varySpec
-	max     int
-}
-
-func newVaryIndex(max int) *varyIndex {
-	if max <= 0 {
-		max = DefaultVaryIndexMax
-	}
-	return &varyIndex{entries: make(map[string]varySpec), max: max}
-}
-
-func (x *varyIndex) get(base string) (varySpec, bool) {
-	x.mu.RLock()
-	defer x.mu.RUnlock()
-	spec, ok := x.entries[base]
-	return spec, ok
-}
-
-// set records a non-empty spec, or forgets the URL when spec is empty. It reports
-// false when the index is full and the spec could not be recorded; the caller must
-// then not store the variant, because no later request could find it.
-func (x *varyIndex) set(base string, spec varySpec) bool {
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	if spec.empty() {
-		delete(x.entries, base)
-		return true
-	}
-	if _, exists := x.entries[base]; !exists && len(x.entries) >= x.max {
+// validCookiePattern accepts a cookie name, or a non-empty prefix followed by a
+// single trailing "*". A bare "*" would key on every cookie, i.e. per session.
+func validCookiePattern(s string) bool {
+	if !validToken(s) {
 		return false
 	}
-	x.entries[base] = spec
-	return true
+	prefix, wildcard := strings.CutSuffix(s, "*")
+	if strings.Contains(prefix, "*") {
+		return false
+	}
+	return !wildcard || prefix != ""
 }
 
-// respectVaryEnabled reports whether origin Vary declarations split the cache. A nil
+// respectVaryEnabled reports whether origin vary declarations split the cache. A nil
 // RespectVary means the module was built without Provision (unit tests): off.
 func (s *Sidekick) respectVaryEnabled() bool {
-	return s.RespectVary != nil && *s.RespectVary && s.varyIdx != nil
+	return s.RespectVary != nil && *s.RespectVary
 }
 
 // varyCDNNoStoreEnabled reports whether varied responses are withheld from shared
@@ -176,16 +202,37 @@ func (s *Sidekick) varyCDNNoStoreEnabled() bool {
 	return s.VaryCDNNoStore == nil || *s.VaryCDNNoStore
 }
 
-// lookupKey returns the key a request should be served from, adding any learned
-// vary dimensions to dims so downstream headers describe them.
+// responseVarySpec is what an origin response declares it varies on, as far as this
+// configuration honors it.
+func (s *Sidekick) responseVarySpec(hdr http.Header) varySpec {
+	if !s.respectVaryEnabled() {
+		return varySpec{}
+	}
+	return parseResponseVary(hdr, s.VaryHeaders)
+}
+
+// lookupKey returns the key a request should be served from. When the base key holds
+// a vary marker, that is the request's variant key, and the marker's spec is added to
+// dims so the downstream headers describe it.
+//
+// Every failure is a plain miss: a marker that was evicted, expired or purged before
+// its variants is relearned from the next origin response, and orphaned variants age
+// out like any other entry.
 func (s *Sidekick) lookupKey(base string, r *http.Request, dims keyDims) (string, keyDims) {
 	if !s.respectVaryEnabled() {
 		return base, dims
 	}
-	spec, ok := s.varyIdx.get(base)
-	if !ok {
+	s.syncHandler.cacheMu.RLock()
+	md, err := s.Storage.GetMetadata(base)
+	s.syncHandler.cacheMu.RUnlock()
+	if err != nil || !md.isVaryMarker() {
 		return base, dims
 	}
-	dims.Vary = spec
-	return spec.variantKey(base, r), dims
+	dims.Vary = *md.Vary
+	return md.Vary.variantKey(base, r), dims
+}
+
+// newVaryMarker builds the entry stored under a base key to record its vary spec.
+func newVaryMarker(path string, spec varySpec) *Metadata {
+	return &Metadata{Path: path, Vary: &spec}
 }

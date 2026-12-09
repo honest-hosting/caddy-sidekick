@@ -86,14 +86,11 @@ func (w *bypassResponseWriter) applyHeaders(status int) {
 	}
 
 	hdr.Set(CacheHeaderName, "BYPASS")
-	// Keep the origin's own vary statement visible to downstream caches; the
-	// chokepoint below rewrites Vary from dims.
-	decision := parseResponseVary(hdr)
+	// A bypassed response still describes what it varies on, so downstream caches
+	// see the same Vary as on a MISS or HIT for the URL. The private declaration
+	// header is never sent downstream.
+	w.dims.Vary = w.sidekick.responseVarySpec(hdr)
 	hdr.Del(VaryCookieHeader)
-	if w.sidekick.respectVaryEnabled() {
-		w.dims.Vary = decision.spec
-		w.dims.Passthrough = decision.passthrough
-	}
 	w.sidekick.applyDownstreamCacheHeaders(hdr, w.dims, state, nil)
 }
 
@@ -169,10 +166,12 @@ type ResponseWriter struct {
 	cacheMu  *sync.RWMutex
 	bufMu    sync.Mutex
 
-	// baseKey is the key before any learned vary dimensions. When the origin's
-	// response declares what it varies on, cacheKey is re-derived from baseKey so
-	// the entry is stored under the variant this request belongs to.
-	baseKey string
+	// baseKey is the key before any vary dimensions. When the origin's response
+	// declares what it varies on, cacheKey is re-derived from baseKey so the entry
+	// is stored under the variant this request belongs to, and varySpec is written
+	// as a vary marker under baseKey.
+	baseKey  string
+	varySpec varySpec
 
 	// keyDims records which request dimensions varied the cache key, and drives
 	// whether this response may be stored by a shared cache. See
@@ -263,6 +262,16 @@ func (r *ResponseWriter) Close() error {
 				zap.Int("dataSize", len(dataToCache)),
 				zap.Bool("isStreaming", r.isStreaming))
 
+			// A varied response is only findable through the marker under its base
+			// key, so the marker goes first; without it the variant is not stored.
+			if !r.varySpec.empty() {
+				marker := newVaryMarker(r.origUrl.Path, r.varySpec)
+				if cacheErr = r.SetWithKey(r.baseKey, marker, nil); cacheErr != nil {
+					r.Error("Failed to store vary marker", zap.Error(cacheErr))
+					return
+				}
+			}
+
 			// Store in cache using the cache key we built
 			cacheErr = r.SetWithKey(r.cacheKey, meta, dataToCache)
 			if cacheErr != nil {
@@ -322,32 +331,21 @@ func (r *ResponseWriter) WriteHeader(status int) {
 		}
 	}
 
-	// Respect what the origin says this response varies on. The private
-	// X-Sidekick-Vary declaration is consumed here and never sent downstream.
-	decision := parseResponseVary(hdr)
+	// Respect what the origin says this response varies on ("last response wins"
+	// per URL). The private X-Sidekick-Vary declaration is consumed here and never
+	// sent downstream. A varied response is stored under its variant key, with a
+	// vary marker under the base key (see Close); an unvaried one replaces any
+	// marker at the base key.
+	spec := r.sidekick.responseVarySpec(hdr)
 	hdr.Del(VaryCookieHeader)
-	r.keyDims.Vary = decision.spec
-	r.keyDims.Passthrough = decision.passthrough
-	if r.sidekick.respectVaryEnabled() && !bypass {
-		if decision.uncacheable() {
-			// Vary: Cookie or * — one entry per session is not a cache.
-			bypass = true
-			r.Debug("Bypass caching because the origin varies on Cookie or *",
-				zap.Strings("vary", decision.passthrough))
-		} else if r.baseKey != "" {
-			if !r.sidekick.varyIdx.set(r.baseKey, decision.spec) {
-				bypass = true
-				r.Debug("Bypass caching because the vary index is full")
-			} else if decision.spec.empty() {
-				r.cacheKey = r.baseKey
-			} else {
-				r.cacheKey = decision.spec.variantKey(r.baseKey, r.Request)
-			}
+	r.keyDims.Vary = spec
+	if !bypass && r.baseKey != "" {
+		r.varySpec = spec
+		if spec.empty() {
+			r.cacheKey = r.baseKey
+		} else {
+			r.cacheKey = spec.variantKey(r.baseKey, r.Request)
 		}
-	} else if !r.sidekick.respectVaryEnabled() {
-		// respect_vary off: legacy behavior, the key ignores origin declarations.
-		r.keyDims.Vary = varySpec{}
-		r.keyDims.Passthrough = nil
 	}
 
 	if bypass {

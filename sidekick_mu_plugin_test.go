@@ -200,6 +200,7 @@ func TestMuPluginDeployment(t *testing.T) {
 				expectedFiles := []string{
 					"caddySidekickContentCachePurge.php",
 					"caddySidekickForceUrlRewrite.php",
+					"caddySidekickVary.php",
 				}
 
 				for _, file := range expectedFiles {
@@ -239,6 +240,7 @@ func TestMuPluginRemoval(t *testing.T) {
 	expectedFiles := []string{
 		"caddySidekickContentCachePurge.php",
 		"caddySidekickForceUrlRewrite.php",
+		"caddySidekickVary.php",
 	}
 
 	for _, file := range expectedFiles {
