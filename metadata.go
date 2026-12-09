@@ -87,8 +87,17 @@ type Metadata struct {
 	Header    [][]string `json:"h,omitempty"`
 	Timestamp int64      `json:"t,omitempty"`
 	Path      string     `json:"p,omitempty"` // Original request path
+	// Vary, when set, makes this entry a vary marker rather than a response: the
+	// URL varies on these dimensions and its responses live under variant keys.
+	Vary *varySpec `json:"v,omitempty"`
 
 	contentEncoding string
+}
+
+// isVaryMarker reports whether the entry records a vary spec instead of a response.
+// A marker must never be served.
+func (m *Metadata) isVaryMarker() bool {
+	return m != nil && m.Vary != nil
 }
 
 func NewMetadata(stateCode int, hdr http.Header) *Metadata {

@@ -344,6 +344,38 @@ func (s *Storage) purgeAsync(key string) {
 	}()
 }
 
+// GetMetadata returns an entry's metadata without reading its body. Both tiers keep
+// metadata in memory (the disk index loads it with the entry), so this costs no I/O.
+// It is how a lookup discovers a vary marker under a base key.
+func (s *Storage) GetMetadata(key string) (*Metadata, error) {
+	keyMu := s.getKeyMutex(key)
+	keyMu.RLock()
+	defer keyMu.RUnlock()
+
+	var md *Metadata
+	if memCache := s.GetMemCache(); memCache != nil {
+		if item, ok := memCache.Get(key); ok && item != nil && (*item).Metadata != nil {
+			md = (*item).Metadata
+		}
+	}
+	if md == nil {
+		if diskCache := s.GetDiskCache(); diskCache != nil {
+			if item, err := diskCache.Get(key); err == nil && item != nil && item.Metadata != nil {
+				md = item.Metadata
+			}
+		}
+	}
+	if md == nil {
+		return nil, ErrCacheNotFound
+	}
+	// Expired entries are left for Get/eviction to clean up: an asynchronous purge
+	// from here could race with the store that is about to replace the entry.
+	if s.isExpired(md.Timestamp) {
+		return nil, ErrCacheExpired
+	}
+	return md, nil
+}
+
 // nopSeekCloser adapts an in-memory reader to io.ReadSeekCloser so callers can treat
 // memory- and disk-backed entries identically.
 type nopSeekCloser struct {
@@ -386,6 +418,11 @@ func (s *Storage) SetWithKey(key string, metadata *Metadata, data []byte) error 
 	// Try to store in memory first if it fits within the per-item size limit and memory cache is enabled
 	if s.memMaxSize > 0 && s.memItemMaxSize > 0 && dataSize <= s.memItemMaxSize {
 		if err := s.storeInMemory(key, data, metadata); err == nil {
+			// An older entry for this key on disk would resurface once the memory
+			// copy is evicted, e.g. a response replaced by a vary marker.
+			if diskCache := s.GetDiskCache(); diskCache != nil {
+				_ = diskCache.Delete(key)
+			}
 			if s.logger != nil {
 				s.logger.Debug("Stored in memory cache",
 					zap.String("key", key),
@@ -399,7 +436,11 @@ func (s *Storage) SetWithKey(key string, metadata *Metadata, data []byte) error 
 		}
 	}
 
-	// Store on disk
+	// Store on disk. Memory is read first, so an older memory entry for this key
+	// (a vary marker replaced by a large unvaried response) would shadow it.
+	if memCache := s.GetMemCache(); memCache != nil {
+		memCache.Delete(key)
+	}
 	diskCache := s.GetDiskCache()
 	if diskCache != nil {
 		cacheDir := path.Join(s.loc, key)
