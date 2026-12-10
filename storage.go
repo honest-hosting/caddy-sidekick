@@ -70,7 +70,49 @@ type Storage struct {
 	keyMutexes [keyMutexShards]sync.RWMutex
 	// WaitGroup for tracking async operations
 	asyncOps sync.WaitGroup
+
+	// Two-tier mode (cache_disk_write_through). When enabled, every entry stored in
+	// memory is also persisted to disk in the background, and disk hits are
+	// promoted back into memory. Memory becomes a hot subset of the disk tier
+	// instead of the only copy, so a memory eviction or a process reload no longer
+	// loses the entry. Off by default: the legacy layout uses disk only for items
+	// that do not fit in memory.
+	writeThrough bool
+	// persistSem bounds concurrent background disk writes.
+	persistSem chan struct{}
+	// flushGen increments on every Flush, so a background persist that raced a
+	// flush can tell and must not resurrect a purged entry.
+	flushGen atomic.Uint64
+	// pending maps a key to the memory item whose background persist has not run
+	// yet. Purge and a newer store replace or remove it, which cancels the older
+	// persist. Deliberately separate from the memory tier: under a burst of misses
+	// an entry can be evicted from memory before its persist runs, and that must
+	// not cancel the persist — that is exactly when the disk copy is needed.
+	pendingMu sync.Mutex
+	pending   map[string]*MemoryCacheItem
+	// pendingBytes is the payload held by admitted, not yet finished persists.
+	// Admission stops at maxPendingBytes, so a slow disk cannot make queued
+	// writes retain unbounded memory outside the memory tier's own limit.
+	pendingBytes    atomic.Int64
+	maxPendingBytes int64
+	// flushMu makes disk writes and Flush mutually exclusive: writers hold it
+	// shared, Flush exclusively. A write therefore always lands entirely before or
+	// entirely after a flush, and can never touch the post-flush index or files on
+	// behalf of a pre-flush store.
+	flushMu sync.RWMutex
 }
+
+// DefaultPersistConcurrency bounds background write-through disk writes.
+const DefaultPersistConcurrency = 4
+
+// DefaultMaxPendingPersistBytes bounds the payload queued for background disk
+// writes. Stores beyond it stay memory-only (the legacy layout) instead of
+// queueing more memory.
+const DefaultMaxPendingPersistBytes = 64 * 1024 * 1024
+
+// flushTrashSuffix names the sibling directory a flushed cache tree is moved to
+// before it is deleted in the background.
+const flushTrashSuffix = ".sidekick-flush-"
 
 type MemoryCacheItem struct {
 	*Metadata
@@ -93,8 +135,7 @@ func NewStorage(loc string, ttl int, memItemMaxSize int, memMaxSize int, memMaxC
 	}
 
 	// Initialize memory cache
-	memCache := NewMemoryCache[string, *MemoryCacheItem](s.memMaxCount, s.memMaxSize)
-	s.memCache.Store(memCache)
+	s.memCache.Store(s.newMemCache())
 
 	// Create cache directory if it doesn't exist
 	if err := os.MkdirAll(loc, 0755); err != nil {
@@ -102,6 +143,9 @@ func NewStorage(loc string, ttl int, memItemMaxSize int, memMaxSize int, memMaxC
 			logger.Error("Failed to create cache directory", zap.String("path", loc), zap.Error(err))
 		}
 	}
+
+	// Remove trees left behind by a flush that was interrupted by a restart.
+	s.removeFlushTrashAsync()
 
 	// Initialize disk cache
 	diskCache := NewDiskCache(loc, diskMaxCount, int64(diskMaxSize), int64(diskItemMaxSize), logger)
@@ -127,6 +171,66 @@ func NewStorage(loc string, ttl int, memItemMaxSize int, memMaxSize int, memMaxC
 // sites, so widening it buys churn rather than clarity.
 func (s *Storage) SetCompressMaxSize(n int) {
 	s.compressMaxSize = n
+}
+
+// SetWriteThrough enables two-tier mode: every memory store is also persisted to
+// disk in the background (bounded by concurrency), and disk hits are promoted into
+// memory. Call before serving traffic.
+func (s *Storage) SetWriteThrough(enabled bool, concurrency int) {
+	if concurrency <= 0 {
+		concurrency = DefaultPersistConcurrency
+	}
+	s.writeThrough = enabled
+	s.persistSem = make(chan struct{}, concurrency)
+	if s.maxPendingBytes <= 0 {
+		s.maxPendingBytes = DefaultMaxPendingPersistBytes
+	}
+	s.pendingMu.Lock()
+	s.pending = make(map[string]*MemoryCacheItem)
+	s.pendingMu.Unlock()
+}
+
+// cancelPending drops any not-yet-run persist for key. Caller holds the key lock.
+func (s *Storage) cancelPending(key string) {
+	if !s.writeThrough {
+		return
+	}
+	s.pendingMu.Lock()
+	delete(s.pending, key)
+	s.pendingMu.Unlock()
+}
+
+// pendingItem returns the queued write-through entry for key, if any.
+func (s *Storage) pendingItem(key string) *MemoryCacheItem {
+	if !s.writeThrough {
+		return nil
+	}
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	return s.pending[key]
+}
+
+// PendingMetadata returns the metadata of a queued write-through entry, so a path
+// purge can find entries that have left memory but are not on disk yet.
+func (s *Storage) PendingMetadata(key string) *Metadata {
+	if item := s.pendingItem(key); item != nil {
+		return item.Metadata
+	}
+	return nil
+}
+
+// WriteThrough reports whether two-tier mode is enabled.
+func (s *Storage) WriteThrough() bool {
+	return s.writeThrough
+}
+
+// newMemCache builds an empty memory tier wired to the eviction counter.
+func (s *Storage) newMemCache() *MemoryCache[string, *MemoryCacheItem] {
+	mc := NewMemoryCache[string, *MemoryCacheItem](s.memMaxCount, s.memMaxSize)
+	mc.SetEvictHook(func(reason string) {
+		GetMetrics().RecordEviction("memory", reason)
+	})
+	return mc
 }
 
 func (s *Storage) GetMemCache() *MemoryCache[string, *MemoryCacheItem] {
@@ -182,6 +286,15 @@ func (s *Storage) Get(key string) ([]byte, *Metadata, error) {
 		}
 	}
 
+	// Two-tier: evicted from memory while its disk write is still queued. This
+	// is the newest store for the key, so it must be checked before disk, which
+	// may still hold an older version.
+	if item := s.pendingItem(key); item != nil && item.Metadata != nil && !s.isExpired(item.Timestamp) {
+		metrics := GetMetrics()
+		metrics.RecordCacheOperation("get", "hit", "memory")
+		return item.value.Bytes(), item.Metadata, nil
+	}
+
 	// Check disk cache
 	diskCache := s.GetDiskCache()
 	if diskCache != nil {
@@ -199,6 +312,17 @@ func (s *Storage) Get(key string) ([]byte, *Metadata, error) {
 				metrics := GetMetrics()
 				metrics.RecordCacheOperation("get", "hit", "disk")
 				metrics.RecordItemSize("disk", "default", int64(len(data)))
+
+				// Two-tier: a disk hit is evidence the entry is warm again, so
+				// keep the next request off the disk (and off fileMu, metadata
+				// parsing and decompression). Safe under the key read lock: the
+				// writers that could race it (Purge, persist) take the write lock.
+				if s.writeThrough && s.fitsInMemory(len(data)) {
+					md = md.withoutHeader("X-Compression-Type")
+					if _, err := s.storeInMemory(key, data, md); err == nil {
+						metrics.RecordTierOperation("promote")
+					}
+				}
 				return data, md, nil
 			}
 			if err == ErrCacheExpired {
@@ -253,6 +377,13 @@ func (s *Storage) GetReader(key string) (io.ReadSeekCloser, *Metadata, int64, er
 			metrics.RecordItemSize("memory", "default", int64(len(data)))
 			return nopSeekCloser{bytes.NewReader(data)}, (*cacheItem).Metadata, int64(len(data)), nil
 		}
+	}
+
+	// Queued write-through entry: newer than anything on disk (see Get).
+	if item := s.pendingItem(key); item != nil && item.Metadata != nil && !s.isExpired(item.Timestamp) {
+		data := item.value.Bytes()
+		GetMetrics().RecordCacheOperation("get", "hit", "memory")
+		return nopSeekCloser{bytes.NewReader(data)}, item.Metadata, int64(len(data)), nil
 	}
 
 	diskCache := s.GetDiskCache()
@@ -384,8 +515,8 @@ func (s *Storage) SetWithKey(key string, metadata *Metadata, data []byte) error 
 	}
 
 	// Try to store in memory first if it fits within the per-item size limit and memory cache is enabled
-	if s.memMaxSize > 0 && s.memItemMaxSize > 0 && dataSize <= s.memItemMaxSize {
-		if err := s.storeInMemory(key, data, metadata); err == nil {
+	if s.fitsInMemory(dataSize) {
+		if item, err := s.storeInMemory(key, data, metadata); err == nil {
 			if s.logger != nil {
 				s.logger.Debug("Stored in memory cache",
 					zap.String("key", key),
@@ -395,69 +526,189 @@ func (s *Storage) SetWithKey(key string, metadata *Metadata, data []byte) error 
 			metrics := GetMetrics()
 			metrics.RecordCacheOperation("store", "success", "memory")
 			metrics.RecordItemSize("memory", "default", int64(dataSize))
+
+			// Two-tier: also persist to disk, off the request path. The memory
+			// copy serves immediately; the disk copy is what survives an LRU
+			// eviction or a reload.
+			if s.writeThrough && s.GetDiskCache() != nil {
+				if !s.persistAsync(key, item, data, metadata) {
+					// Not queued: an older disk copy must not outlive this
+					// store and reappear once memory evicts it.
+					s.dropDiskCopy(key)
+				}
+			} else {
+				// Legacy layout: an older (larger) version of this key on disk
+				// would otherwise be served again after memory evicts this one.
+				s.dropDiskCopy(key)
+			}
 			return nil
 		}
 	}
+
+	// Disk-only store (too large for memory). It supersedes any memory copy and
+	// any queued persist of an older, smaller version, which would otherwise
+	// overwrite this one on disk or keep serving the old body.
+	if memCache := s.GetMemCache(); memCache != nil {
+		memCache.Delete(key)
+	}
+	s.cancelPending(key)
 
 	// Store on disk
-	diskCache := s.GetDiskCache()
-	if diskCache != nil {
-		cacheDir := path.Join(s.loc, key)
-		dataFilePath := path.Join(cacheDir, "data")
-
-		// Store the data
-		if err := s.storeDataToDisk(cacheDir, dataFilePath, data, metadata); err != nil {
-			if s.logger != nil {
-				s.logger.Error("Failed to store data on disk",
-					zap.String("key", key),
-					zap.Error(err))
-			}
-			return err
-		}
-
-		// Calculate actual size on disk
-		var actualSize int64
-		filepath.Walk(cacheDir, func(path string, info os.FileInfo, err error) error { //nolint:errcheck
-			if err == nil && !info.IsDir() {
-				actualSize += info.Size()
-			}
-			return nil
-		})
-
-		// Create disk cache item
-		item := &DiskCacheItem{
-			Metadata:   metadata,
-			Path:       cacheDir,
-			Size:       actualSize,
-			AccessTime: time.Now(),
-			ModTime:    time.Now(),
-		}
-
-		// Add to disk cache
-		if err := diskCache.Put(key, item); err != nil {
-			// If we can't add to cache index, remove the files
-			_ = os.RemoveAll(cacheDir)
-			return err
-		}
-
+	s.flushMu.RLock()
+	_, err := s.writeToDisk(key, metadata, data)
+	s.flushMu.RUnlock()
+	if err != nil {
 		if s.logger != nil {
-			s.logger.Debug("Stored on disk",
-				zap.String("key", key),
-				zap.String("size", diskCache.humanizeSize(actualSize)))
+			s.logger.Error("Failed to store data on disk", zap.String("key", key), zap.Error(err))
 		}
-		// Record metrics
-		metrics := GetMetrics()
-		metrics.RecordCacheOperation("store", "success", "disk")
-		metrics.RecordItemSize("disk", "default", actualSize)
+		return err
 	}
-
 	return nil
 }
 
-func (s *Storage) storeInMemory(key string, data []byte, metadata *Metadata) error {
+// dropDiskCopy removes a disk entry for key, if one is indexed. Caller holds the key lock.
+func (s *Storage) dropDiskCopy(key string) {
+	if dc := s.GetDiskCache(); dc != nil {
+		if _, ok := dc.Peek(key); ok {
+			_ = dc.Delete(key)
+		}
+	}
+}
+
+// fitsInMemory reports whether an entry of dataSize bytes is eligible for the
+// memory tier.
+func (s *Storage) fitsInMemory(dataSize int) bool {
+	return s.memMaxSize > 0 && s.memItemMaxSize > 0 && dataSize <= s.memItemMaxSize
+}
+
+// writeToDisk stores one entry on disk and indexes it. The caller must hold the
+// key's write lock. metadata may be modified (compression marker), so callers that
+// share it with the memory tier must pass a copy.
+func (s *Storage) writeToDisk(key string, metadata *Metadata, data []byte) (bool, error) {
+	diskCache := s.GetDiskCache()
+	if diskCache == nil {
+		return false, nil
+	}
+
+	cacheDir := path.Join(s.loc, key)
+	dataFilePath := path.Join(cacheDir, "data")
+
+	// Store the data. Callers log failures: a background persist that lost a
+	// race with Flush fails here by design and is not an error.
+	if err := s.storeDataToDisk(cacheDir, dataFilePath, data, metadata); err != nil {
+		return false, err
+	}
+
+	// Calculate actual size on disk
+	var actualSize int64
+	filepath.Walk(cacheDir, func(path string, info os.FileInfo, err error) error { //nolint:errcheck
+		if err == nil && !info.IsDir() {
+			actualSize += info.Size()
+		}
+		return nil
+	})
+
+	// Create disk cache item
+	item := &DiskCacheItem{
+		Metadata:   metadata,
+		Path:       cacheDir,
+		Size:       actualSize,
+		AccessTime: time.Now(),
+		ModTime:    time.Now(),
+	}
+
+	// Add to disk cache
+	if err := diskCache.Put(key, item); err != nil {
+		// If we can't add to cache index, remove the files
+		_ = os.RemoveAll(cacheDir)
+		return false, err
+	}
+
+	if s.logger != nil {
+		s.logger.Debug("Stored on disk",
+			zap.String("key", key),
+			zap.String("size", diskCache.humanizeSize(actualSize)))
+	}
+	// Record metrics
+	metrics := GetMetrics()
+	metrics.RecordCacheOperation("store", "success", "disk")
+	metrics.RecordItemSize("disk", "default", actualSize)
+	return true, nil
+}
+
+// persistAsync queues a memory-tier entry to be written through to disk in the
+// background, and reports whether it was queued.
+//
+// Admission is bounded by the payload bytes already queued (maxPendingBytes): when
+// the disk falls behind, further stores stay memory-only instead of retaining more
+// memory outside the memory tier's own limit.
+//
+// The write runs under the key's write lock and the shared flush lock, and only if
+// this item is still the pending store for the key and no flush has happened since.
+// Purge and a newer store replace or remove the pending entry; Flush clears the table
+// and bumps the generation. Either way a late persist cannot resurrect an entry that
+// was purged, replaced or flushed.
+func (s *Storage) persistAsync(key string, item *MemoryCacheItem, data []byte, metadata *Metadata) bool {
+	size := int64(len(data))
+	if s.pendingBytes.Add(size) > s.maxPendingBytes && size > 0 {
+		s.pendingBytes.Add(-size)
+		GetMetrics().RecordTierOperation("persist_dropped")
+		return false
+	}
+
+	gen := s.flushGen.Load()
+	md := metadata.clone()
+
+	// Registered synchronously (the caller holds the key lock), so a Purge that
+	// follows this store always sees and cancels it.
+	s.pendingMu.Lock()
+	s.pending[key] = item
+	s.pendingMu.Unlock()
+
+	s.asyncOps.Add(1)
+	go func() {
+		defer s.asyncOps.Done()
+		defer s.pendingBytes.Add(-size)
+
+		s.persistSem <- struct{}{}
+		defer func() { <-s.persistSem }()
+
+		keyMu := s.getKeyMutex(key)
+		keyMu.Lock()
+		defer keyMu.Unlock()
+		s.flushMu.RLock()
+		defer s.flushMu.RUnlock()
+
+		metrics := GetMetrics()
+
+		// Still the current store for this key, in the current flush generation?
+		s.pendingMu.Lock()
+		current := s.pending[key] == item
+		if current {
+			delete(s.pending, key)
+		}
+		s.pendingMu.Unlock()
+		if !current || s.flushGen.Load() != gen {
+			metrics.RecordTierOperation("persist_skipped")
+			return
+		}
+
+		if _, err := s.writeToDisk(key, md, data); err != nil {
+			if s.logger != nil {
+				s.logger.Error("Failed to persist cache entry to disk", zap.String("key", key), zap.Error(err))
+			}
+			metrics.RecordTierOperation("persist_error")
+			return
+		}
+		metrics.RecordTierOperation("persist_ok")
+	}()
+	return true
+}
+
+func (s *Storage) storeInMemory(key string, data []byte, metadata *Metadata) (*MemoryCacheItem, error) {
 	memCache := s.GetMemCache()
 	if memCache == nil {
-		return fmt.Errorf("memory cache not initialized")
+		return nil, fmt.Errorf("memory cache not initialized")
 	}
 
 	// Store in memory cache
@@ -469,7 +720,7 @@ func (s *Storage) storeInMemory(key string, data []byte, metadata *Metadata) err
 	totalCost := len(data) + 500
 	memCache.Put(key, item, totalCost)
 
-	return nil
+	return item, nil
 }
 
 func (s *Storage) Purge(key string) error {
@@ -483,6 +734,10 @@ func (s *Storage) Purge(key string) error {
 	if memCache != nil {
 		memCache.Delete(key)
 	}
+
+	// Cancel a background persist that has not run yet, so it cannot write the
+	// purged entry back to disk.
+	s.cancelPending(key)
 
 	// Remove from disk cache
 	diskCache := s.GetDiskCache()
@@ -510,12 +765,49 @@ func (s *Storage) Purge(key string) error {
 }
 
 func (s *Storage) Flush() error {
+	// Wait for in-flight disk writes and keep new ones out until the new tree and
+	// index are in place.
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+
+	// Invalidate queued background persists before anything is cleared.
+	s.flushGen.Add(1)
+	if s.writeThrough {
+		s.pendingMu.Lock()
+		s.pending = make(map[string]*MemoryCacheItem)
+		s.pendingMu.Unlock()
+	}
+
 	// Clear memory cache
-	memCache := NewMemoryCache[string, *MemoryCacheItem](s.memMaxCount, s.memMaxSize)
-	s.memCache.Store(memCache)
+	s.memCache.Store(s.newMemCache())
 
 	// Clear disk cache
 	s.fileMu.Lock()
+
+	// Fast path: move the whole tree aside and delete it in the background. With a
+	// write-through disk tier the cache can hold hundreds of thousands of entries,
+	// and deleting them inline would hold fileMu (and the caller's purge lock) for
+	// as long as that takes. A rename is O(1); it fails harmlessly (for example when
+	// the cache directory is a mount point) and falls back to the inline delete.
+	clean := filepath.Clean(s.loc)
+	trash := fmt.Sprintf("%s%s%d", clean, flushTrashSuffix, time.Now().UnixNano())
+	if renameErr := os.Rename(clean, trash); renameErr == nil {
+		err := os.MkdirAll(clean, 0755)
+		s.fileMu.Unlock()
+		s.removeFlushTrashAsync()
+		if err == nil {
+			s.diskCache.Store(NewDiskCache(s.loc, s.diskMaxCount, int64(s.diskMaxSize), int64(s.diskItemMaxSize), s.logger))
+		}
+		if s.logger != nil {
+			if err != nil {
+				s.logger.Error("Failed to flush cache", zap.Error(err))
+			} else {
+				s.logger.Info("Cache flushed")
+			}
+		}
+		return err
+	}
+
 	// Remove contents of cache directory, not the directory itself
 	dir, err := os.Open(s.loc)
 	if err == nil {
@@ -552,6 +844,24 @@ func (s *Storage) Flush() error {
 	return err
 }
 
+// removeFlushTrashAsync deletes cache trees that Flush moved aside, including any
+// left behind by a restart before their deletion finished.
+func (s *Storage) removeFlushTrashAsync() {
+	matches, err := filepath.Glob(filepath.Clean(s.loc) + flushTrashSuffix + "*")
+	if err != nil || len(matches) == 0 {
+		return
+	}
+	s.asyncOps.Add(1)
+	go func() {
+		defer s.asyncOps.Done()
+		for _, m := range matches {
+			if rmErr := os.RemoveAll(m); rmErr != nil && s.logger != nil {
+				s.logger.Warn("Failed to remove flushed cache tree", zap.String("path", m), zap.Error(rmErr))
+			}
+		}
+	}()
+}
+
 func (s *Storage) List() map[string][]string {
 	result := make(map[string][]string)
 	memKeys := make([]string, 0)
@@ -572,8 +882,20 @@ func (s *Storage) List() map[string][]string {
 		diskKeys = diskCache.List()
 	}
 
+	// Queued write-through entries that have already left memory are in neither
+	// list above, but a path purge must still find and cancel them.
+	pendingKeys := make([]string, 0)
+	if s.writeThrough {
+		s.pendingMu.Lock()
+		for key := range s.pending {
+			pendingKeys = append(pendingKeys, key)
+		}
+		s.pendingMu.Unlock()
+	}
+
 	result["mem"] = memKeys
 	result["disk"] = diskKeys
+	result["pending"] = pendingKeys
 	return result
 }
 

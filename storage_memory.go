@@ -13,6 +13,19 @@ type MemoryCache[K comparable, V any] struct {
 	ll          *list.List
 	cache       map[K]*list.Element
 	currentCost int64
+
+	// onEvict, when set, is called for every entry dropped to satisfy a capacity
+	// limit ("count" or "cost"). It runs under c.mu, so it must be cheap and must
+	// not call back into the cache. Explicit Delete calls are not evictions.
+	onEvict func(reason string)
+}
+
+// SetEvictHook registers a callback that observes capacity evictions. Used to make
+// silent LRU loss visible in metrics.
+func (c *MemoryCache[K, V]) SetEvictHook(f func(reason string)) {
+	c.mu.Lock()
+	c.onEvict = f
+	c.mu.Unlock()
 }
 
 type entry[K comparable, V any] struct {
@@ -123,6 +136,9 @@ func (c *MemoryCache[K, V]) evictByCount() {
 		elem := c.ll.Back()
 		if elem != nil {
 			c.removeElement(elem)
+			if c.onEvict != nil {
+				c.onEvict("count")
+			}
 		}
 	}
 }
@@ -136,6 +152,9 @@ func (c *MemoryCache[K, V]) evictByCost() {
 		elem := c.ll.Back()
 		if elem != nil {
 			c.removeElement(elem)
+			if c.onEvict != nil {
+				c.onEvict("cost")
+			}
 		}
 	}
 }
