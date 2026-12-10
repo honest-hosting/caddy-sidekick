@@ -186,8 +186,45 @@ type ResponseWriter struct {
 	// an error status. Such URLs are exempted from miss collapsing for a while.
 	originUncacheable bool
 
+	// aborted records that the origin handler failed (error or panic) after the
+	// response started; nothing captured may be stored.
+	aborted bool
+
+	// onBypass, when set, is called once when WriteHeader decides the response
+	// will not be stored. Miss collapsing uses it to release followers early.
+	onBypass func()
+
 	// Reference to parent
 	sidekick *Sidekick
+}
+
+// verifyComplete must be called when the origin handler has returned successfully,
+// before anything else rewrites the response headers. A body shorter or longer than
+// the origin's Content-Length was cut off somewhere; storing it would serve a broken
+// page to everyone.
+func (r *ResponseWriter) verifyComplete() {
+	if atomic.LoadInt32(&r.needCache) != 1 {
+		return
+	}
+	cl := r.ResponseWriter.Header().Get("Content-Length")
+	if cl == "" {
+		return
+	}
+	r.bufMu.Lock()
+	captured := r.totalSize
+	r.bufMu.Unlock()
+	if n, err := strconv.ParseInt(cl, 10, 64); err == nil && n != captured {
+		r.Debug("Not caching: body length differs from Content-Length",
+			zap.Int64("content_length", n), zap.Int64("captured", captured))
+		r.abortFill()
+	}
+}
+
+// abortFill marks the response as interrupted: the capture is incomplete and must
+// not be stored.
+func (r *ResponseWriter) abortFill() {
+	r.aborted = true
+	atomic.StoreInt32(&r.needCache, 0)
 }
 
 func (r *ResponseWriter) Unwrap() http.ResponseWriter {
@@ -340,6 +377,10 @@ func (r *ResponseWriter) WriteHeader(status int) {
 
 		hdr.Set(r.cacheHeaderName, "BYPASS")
 		r.sidekick.applyDownstreamCacheHeaders(hdr, r.keyDims, state, nil)
+		if r.onBypass != nil {
+			r.onBypass()
+			r.onBypass = nil
+		}
 		// Nothing will be cached, so there is no reason to hold the body back.
 		// Abandon the fill before any bytes are written and stream normally.
 		r.abandonCaptureBeforeBody()

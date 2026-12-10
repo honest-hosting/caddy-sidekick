@@ -90,10 +90,25 @@ type Storage struct {
 	// not cancel the persist — that is exactly when the disk copy is needed.
 	pendingMu sync.Mutex
 	pending   map[string]*MemoryCacheItem
+	// pendingBytes is the payload held by admitted, not yet finished persists.
+	// Admission stops at maxPendingBytes, so a slow disk cannot make queued
+	// writes retain unbounded memory outside the memory tier's own limit.
+	pendingBytes    atomic.Int64
+	maxPendingBytes int64
+	// flushMu makes disk writes and Flush mutually exclusive: writers hold it
+	// shared, Flush exclusively. A write therefore always lands entirely before or
+	// entirely after a flush, and can never touch the post-flush index or files on
+	// behalf of a pre-flush store.
+	flushMu sync.RWMutex
 }
 
 // DefaultPersistConcurrency bounds background write-through disk writes.
 const DefaultPersistConcurrency = 4
+
+// DefaultMaxPendingPersistBytes bounds the payload queued for background disk
+// writes. Stores beyond it stay memory-only (the legacy layout) instead of
+// queueing more memory.
+const DefaultMaxPendingPersistBytes = 64 * 1024 * 1024
 
 // flushTrashSuffix names the sibling directory a flushed cache tree is moved to
 // before it is deleted in the background.
@@ -167,6 +182,9 @@ func (s *Storage) SetWriteThrough(enabled bool, concurrency int) {
 	}
 	s.writeThrough = enabled
 	s.persistSem = make(chan struct{}, concurrency)
+	if s.maxPendingBytes <= 0 {
+		s.maxPendingBytes = DefaultMaxPendingPersistBytes
+	}
 	s.pendingMu.Lock()
 	s.pending = make(map[string]*MemoryCacheItem)
 	s.pendingMu.Unlock()
@@ -180,6 +198,25 @@ func (s *Storage) cancelPending(key string) {
 	s.pendingMu.Lock()
 	delete(s.pending, key)
 	s.pendingMu.Unlock()
+}
+
+// pendingItem returns the queued write-through entry for key, if any.
+func (s *Storage) pendingItem(key string) *MemoryCacheItem {
+	if !s.writeThrough {
+		return nil
+	}
+	s.pendingMu.Lock()
+	defer s.pendingMu.Unlock()
+	return s.pending[key]
+}
+
+// PendingMetadata returns the metadata of a queued write-through entry, so a path
+// purge can find entries that have left memory but are not on disk yet.
+func (s *Storage) PendingMetadata(key string) *Metadata {
+	if item := s.pendingItem(key); item != nil {
+		return item.Metadata
+	}
+	return nil
 }
 
 // WriteThrough reports whether two-tier mode is enabled.
@@ -249,6 +286,15 @@ func (s *Storage) Get(key string) ([]byte, *Metadata, error) {
 		}
 	}
 
+	// Two-tier: evicted from memory while its disk write is still queued. This
+	// is the newest store for the key, so it must be checked before disk, which
+	// may still hold an older version.
+	if item := s.pendingItem(key); item != nil && item.Metadata != nil && !s.isExpired(item.Timestamp) {
+		metrics := GetMetrics()
+		metrics.RecordCacheOperation("get", "hit", "memory")
+		return item.value.Bytes(), item.Metadata, nil
+	}
+
 	// Check disk cache
 	diskCache := s.GetDiskCache()
 	if diskCache != nil {
@@ -293,19 +339,6 @@ func (s *Storage) Get(key string) ([]byte, *Metadata, error) {
 		}
 	}
 
-	// Two-tier: evicted from memory but its disk write is still queued. It is a
-	// valid entry, so serve it rather than re-render the page.
-	if s.writeThrough {
-		s.pendingMu.Lock()
-		item := s.pending[key]
-		s.pendingMu.Unlock()
-		if item != nil && item.Metadata != nil && !s.isExpired(item.Timestamp) {
-			metrics := GetMetrics()
-			metrics.RecordCacheOperation("get", "hit", "memory")
-			return item.value.Bytes(), item.Metadata, nil
-		}
-	}
-
 	// Record cache miss
 	metrics := GetMetrics()
 	metrics.RecordCacheOperation("get", "miss", "default")
@@ -344,6 +377,13 @@ func (s *Storage) GetReader(key string) (io.ReadSeekCloser, *Metadata, int64, er
 			metrics.RecordItemSize("memory", "default", int64(len(data)))
 			return nopSeekCloser{bytes.NewReader(data)}, (*cacheItem).Metadata, int64(len(data)), nil
 		}
+	}
+
+	// Queued write-through entry: newer than anything on disk (see Get).
+	if item := s.pendingItem(key); item != nil && item.Metadata != nil && !s.isExpired(item.Timestamp) {
+		data := item.value.Bytes()
+		GetMetrics().RecordCacheOperation("get", "hit", "memory")
+		return nopSeekCloser{bytes.NewReader(data)}, item.Metadata, int64(len(data)), nil
 	}
 
 	diskCache := s.GetDiskCache()
@@ -491,20 +531,48 @@ func (s *Storage) SetWithKey(key string, metadata *Metadata, data []byte) error 
 			// copy serves immediately; the disk copy is what survives an LRU
 			// eviction or a reload.
 			if s.writeThrough && s.GetDiskCache() != nil {
-				s.persistAsync(key, item, data, metadata)
+				if !s.persistAsync(key, item, data, metadata) {
+					// Not queued: an older disk copy must not outlive this
+					// store and reappear once memory evicts it.
+					s.dropDiskCopy(key)
+				}
+			} else {
+				// Legacy layout: an older (larger) version of this key on disk
+				// would otherwise be served again after memory evicts this one.
+				s.dropDiskCopy(key)
 			}
 			return nil
 		}
 	}
 
+	// Disk-only store (too large for memory). It supersedes any memory copy and
+	// any queued persist of an older, smaller version, which would otherwise
+	// overwrite this one on disk or keep serving the old body.
+	if memCache := s.GetMemCache(); memCache != nil {
+		memCache.Delete(key)
+	}
+	s.cancelPending(key)
+
 	// Store on disk
-	if _, err := s.writeToDisk(key, metadata, data); err != nil {
+	s.flushMu.RLock()
+	_, err := s.writeToDisk(key, metadata, data)
+	s.flushMu.RUnlock()
+	if err != nil {
 		if s.logger != nil {
 			s.logger.Error("Failed to store data on disk", zap.String("key", key), zap.Error(err))
 		}
 		return err
 	}
 	return nil
+}
+
+// dropDiskCopy removes a disk entry for key, if one is indexed. Caller holds the key lock.
+func (s *Storage) dropDiskCopy(key string) {
+	if dc := s.GetDiskCache(); dc != nil {
+		if _, ok := dc.Peek(key); ok {
+			_ = dc.Delete(key)
+		}
+	}
 }
 
 // fitsInMemory reports whether an entry of dataSize bytes is eligible for the
@@ -568,13 +636,26 @@ func (s *Storage) writeToDisk(key string, metadata *Metadata, data []byte) (bool
 	return true, nil
 }
 
-// persistAsync writes a memory-tier entry through to disk in the background.
+// persistAsync queues a memory-tier entry to be written through to disk in the
+// background, and reports whether it was queued.
 //
-// The write happens under the key's write lock and only if the memory tier still
-// holds exactly this item and no flush has happened since it was stored. That is
-// what keeps a purge or flush that lands between the store and the write from being
-// undone by a late persist resurrecting the purged entry on disk.
-func (s *Storage) persistAsync(key string, item *MemoryCacheItem, data []byte, metadata *Metadata) {
+// Admission is bounded by the payload bytes already queued (maxPendingBytes): when
+// the disk falls behind, further stores stay memory-only instead of retaining more
+// memory outside the memory tier's own limit.
+//
+// The write runs under the key's write lock and the shared flush lock, and only if
+// this item is still the pending store for the key and no flush has happened since.
+// Purge and a newer store replace or remove the pending entry; Flush clears the table
+// and bumps the generation. Either way a late persist cannot resurrect an entry that
+// was purged, replaced or flushed.
+func (s *Storage) persistAsync(key string, item *MemoryCacheItem, data []byte, metadata *Metadata) bool {
+	size := int64(len(data))
+	if s.pendingBytes.Add(size) > s.maxPendingBytes && size > 0 {
+		s.pendingBytes.Add(-size)
+		GetMetrics().RecordTierOperation("persist_dropped")
+		return false
+	}
+
 	gen := s.flushGen.Load()
 	md := metadata.clone()
 
@@ -587,6 +668,7 @@ func (s *Storage) persistAsync(key string, item *MemoryCacheItem, data []byte, m
 	s.asyncOps.Add(1)
 	go func() {
 		defer s.asyncOps.Done()
+		defer s.pendingBytes.Add(-size)
 
 		s.persistSem <- struct{}{}
 		defer func() { <-s.persistSem }()
@@ -594,11 +676,12 @@ func (s *Storage) persistAsync(key string, item *MemoryCacheItem, data []byte, m
 		keyMu := s.getKeyMutex(key)
 		keyMu.Lock()
 		defer keyMu.Unlock()
+		s.flushMu.RLock()
+		defer s.flushMu.RUnlock()
 
 		metrics := GetMetrics()
 
-		// Still the current store for this key? Purge removed it; a newer store
-		// replaced it (and scheduled its own persist); Flush cleared the table.
+		// Still the current store for this key, in the current flush generation?
 		s.pendingMu.Lock()
 		current := s.pending[key] == item
 		if current {
@@ -611,30 +694,15 @@ func (s *Storage) persistAsync(key string, item *MemoryCacheItem, data []byte, m
 		}
 
 		if _, err := s.writeToDisk(key, md, data); err != nil {
-			if s.flushGen.Load() != gen {
-				// Flush moved the tree away mid-write; the flush wins.
-				metrics.RecordTierOperation("persist_skipped")
-				return
-			}
 			if s.logger != nil {
 				s.logger.Error("Failed to persist cache entry to disk", zap.String("key", key), zap.Error(err))
 			}
 			metrics.RecordTierOperation("persist_error")
 			return
 		}
-
-		// A flush that ran while the files were being written may have missed
-		// them; remove what was just written rather than let it outlive the flush.
-		if s.flushGen.Load() != gen {
-			if dc := s.GetDiskCache(); dc != nil {
-				_ = dc.Delete(key)
-			}
-			_ = os.RemoveAll(path.Join(s.loc, key))
-			metrics.RecordTierOperation("persist_skipped")
-			return
-		}
 		metrics.RecordTierOperation("persist_ok")
 	}()
+	return true
 }
 
 func (s *Storage) storeInMemory(key string, data []byte, metadata *Metadata) (*MemoryCacheItem, error) {
@@ -697,7 +765,12 @@ func (s *Storage) Purge(key string) error {
 }
 
 func (s *Storage) Flush() error {
-	// Invalidate in-flight background persists before anything is cleared.
+	// Wait for in-flight disk writes and keep new ones out until the new tree and
+	// index are in place.
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+
+	// Invalidate queued background persists before anything is cleared.
 	s.flushGen.Add(1)
 	if s.writeThrough {
 		s.pendingMu.Lock()
@@ -809,8 +882,20 @@ func (s *Storage) List() map[string][]string {
 		diskKeys = diskCache.List()
 	}
 
+	// Queued write-through entries that have already left memory are in neither
+	// list above, but a path purge must still find and cancel them.
+	pendingKeys := make([]string, 0)
+	if s.writeThrough {
+		s.pendingMu.Lock()
+		for key := range s.pending {
+			pendingKeys = append(pendingKeys, key)
+		}
+		s.pendingMu.Unlock()
+	}
+
 	result["mem"] = memKeys
 	result["disk"] = diskKeys
+	result["pending"] = pendingKeys
 	return result
 }
 

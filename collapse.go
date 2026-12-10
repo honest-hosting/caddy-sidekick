@@ -110,6 +110,8 @@ func (s *Sidekick) awaitMissFill(w http.ResponseWriter, r *http.Request, next ca
 // hit-for-pass table. Must run before the fill is released.
 func (s *Sidekick) publishFillOutcome(fill *inflightFill, cacheKey string, nw *ResponseWriter, metrics *MetricsCollector) {
 	switch {
+	case nw.aborted:
+		fill.outcome.Store(fillAborted)
 	case nw.stored:
 		fill.outcome.Store(fillStored)
 		s.passMarks.clear(cacheKey)

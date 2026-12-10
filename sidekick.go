@@ -1719,7 +1719,22 @@ func (s *Sidekick) serve(w http.ResponseWriter, r *http.Request, next caddyhttp.
 	buf := s.bufferPool.Get().(*bytes.Buffer)
 	buf.Reset()
 	nw := NewResponseWriter(w, r, storage, s.logger, s, fill.once, cacheKey, buf, keyDimensions)
+	if publishOutcome {
+		// Release followers as soon as the response is known not to be stored,
+		// instead of when the origin finishes streaming it. publishFillOutcome
+		// still runs at the end to maintain the hit-for-pass table.
+		nw.onBypass = func() {
+			fill.outcome.Store(fillUncacheable)
+			s.syncHandler.releaseFill(cacheKey, fill)
+		}
+	}
 	defer func() {
+		// A panic in the origin handler leaves a partial body in the capture; it
+		// must not be stored or published as a fill. Re-panic after cleanup.
+		recovered := recover()
+		if recovered != nil {
+			nw.abortFill()
+		}
 		metrics.RecordResponseTime("miss", "default", time.Since(startTime))
 		// Close() reads the captured body out of buf, so the buffer must not go back
 		// to the pool until after it returns — otherwise another request can check it
@@ -1736,6 +1751,9 @@ func (s *Sidekick) serve(w http.ResponseWriter, r *http.Request, next caddyhttp.
 		// finds the entry actually present. The previous implementation deleted the
 		// record immediately in a goroutine, which made it useless for coordination.
 		s.syncHandler.releaseFill(cacheKey, fill)
+		if recovered != nil {
+			panic(recovered)
+		}
 	}()
 
 	// Range fill: nothing in the request path can cache a partial response, so a
@@ -1747,7 +1765,14 @@ func (s *Sidekick) serve(w http.ResponseWriter, r *http.Request, next caddyhttp.
 		return s.serveRangeFill(w, r, next, nw, metrics, startTime)
 	}
 
-	return next.ServeHTTP(nw, r)
+	if err := next.ServeHTTP(nw, r); err != nil {
+		// The origin failed mid-response (upstream error, client gone): whatever
+		// was captured is incomplete and must not become a cache entry.
+		nw.abortFill()
+		return err
+	}
+	nw.verifyComplete()
+	return nil
 }
 
 // awaitFill is the follower side of request collapsing. It waits, briefly, for the
@@ -1829,8 +1854,10 @@ func (s *Sidekick) serveRangeFill(w http.ResponseWriter, r *http.Request, next c
 	nw.captureOnly = true
 
 	if err := next.ServeHTTP(nw, fullReq); err != nil {
+		nw.abortFill()
 		return err
 	}
+	nw.verifyComplete()
 
 	// The fill was given up mid-flight — not a cacheable 200, or it outgrew the
 	// cacheable size — and the full response has already been streamed to the
@@ -1941,7 +1968,7 @@ func (s *Sidekick) handlePurgeRequest(w http.ResponseWriter, r *http.Request, st
 			// Get all cache keys. With a write-through disk tier most keys are in
 			// both lists, so dedupe before checking each one.
 			cacheList := storage.List()
-			allKeys := dedupeKeys(cacheList["mem"], cacheList["disk"])
+			allKeys := dedupeKeys(cacheList["mem"], cacheList["disk"], cacheList["pending"])
 
 			s.logger.Debug("sidekick - total cache keys",
 				zap.Int("memory_keys", len(cacheList["mem"])),
@@ -1994,6 +2021,12 @@ func (s *Sidekick) handlePurgeRequest(w http.ResponseWriter, r *http.Request, st
 				// metadata.json per key is only the fallback for entries without
 				// one; doing it for every disk key made a single-path purge read
 				// the whole cache from disk.
+				// A queued write-through entry that has left memory but is not
+				// on disk yet: purging it cancels the queued write.
+				if meta == nil {
+					meta = storage.PendingMetadata(key)
+				}
+
 				if meta == nil {
 					if diskCache := storage.GetDiskCache(); diskCache != nil {
 						if item, ok := diskCache.Peek(key); ok && item.Metadata != nil && item.Metadata.Path != "" {

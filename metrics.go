@@ -244,7 +244,7 @@ func (m *MetricsCollector) initMetrics() {
 	m.tierOperations = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "caddy_sidekick_tier_operations_total",
-			Help: "Two-tier cache operations: write-through persists (persist_ok, persist_error, persist_skipped) and disk-to-memory promotions (promote)",
+			Help: "Two-tier cache operations: write-through persists (persist_ok, persist_error, persist_skipped, persist_dropped when the write queue is full) and disk-to-memory promotions (promote)",
 		},
 		[]string{"operation"},
 	)
@@ -296,7 +296,7 @@ func (m *MetricsCollector) initMetrics() {
 	for _, ev := range [][2]string{{"memory", "count"}, {"memory", "cost"}, {"disk", "count"}, {"disk", "size"}} {
 		m.evictions.WithLabelValues(ev[0], ev[1]).Add(0)
 	}
-	for _, op := range []string{"persist_ok", "persist_error", "persist_skipped", "promote"} {
+	for _, op := range []string{"persist_ok", "persist_error", "persist_skipped", "persist_dropped", "promote"} {
 		m.tierOperations.WithLabelValues(op).Add(0)
 	}
 	for _, op := range []string{"leader", "collapsed", "fallback_timeout", "fallback_uncacheable", "fallback_waiters", "fallback_retry", "pass_marked", "pass_skipped"} {

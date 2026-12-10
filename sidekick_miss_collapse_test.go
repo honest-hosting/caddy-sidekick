@@ -1,6 +1,7 @@
 package sidekick
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -144,4 +145,101 @@ func TestConcurrentMissCollapse_Disabled(t *testing.T) {
 
 	fireConcurrent(t, s, caddyhttp.HandlerFunc(origin.ServeHTTP), "/legacy/", 5)
 	assert.Equal(t, int32(5), origin.calls.Load())
+}
+
+// brokenOrigin writes a cacheable 200 and part of a body, then fails.
+type brokenOrigin struct {
+	calls atomic.Int32
+}
+
+func (o *brokenOrigin) ServeHTTP(w http.ResponseWriter, r *http.Request) error {
+	n := o.calls.Add(1)
+	w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("<html>partial"))
+	time.Sleep(100 * time.Millisecond)
+	if n == 1 {
+		return fmt.Errorf("upstream connection reset")
+	}
+	_, _ = w.Write([]byte(" and complete</html>"))
+	return nil
+}
+
+// A leader whose origin fails mid-body must not store or publish the partial body.
+func TestConcurrentMissCollapse_InterruptedRenderIsNotShared(t *testing.T) {
+	s := missCollapseSidekick(t)
+	origin := &brokenOrigin{}
+
+	recs := make([]*httptest.ResponseRecorder, 5)
+	var wg sync.WaitGroup
+	for i := range recs {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			req := httptest.NewRequest("GET", "/interrupted/", nil)
+			recs[i] = httptest.NewRecorder()
+			_ = s.ServeHTTP(recs[i], req, caddyhttp.HandlerFunc(origin.ServeHTTP))
+		}(i)
+		if i == 0 {
+			time.Sleep(20 * time.Millisecond) // the first request is the leader
+		}
+	}
+	wg.Wait()
+
+	for i := 1; i < len(recs); i++ {
+		assert.NotEqual(t, "<html>partial", recs[i].Body.String(), "follower %d must not receive the partial body", i)
+	}
+	rec := httptest.NewRecorder()
+	require.NoError(t, s.ServeHTTP(rec, httptest.NewRequest("GET", "/interrupted/", nil), caddyhttp.HandlerFunc(origin.ServeHTTP)))
+	assert.Equal(t, "<html>partial and complete</html>", rec.Body.String(), "only a complete render is cached")
+}
+
+// A body shorter than the declared Content-Length is not cached.
+func TestMissCollapse_TruncatedBodyIsNotCached(t *testing.T) {
+	s := missCollapseSidekick(t)
+	calls := 0
+	origin := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		calls++
+		w.Header().Set("Content-Type", "text/html")
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("<html>short"))
+		return nil
+	})
+	for i := 0; i < 2; i++ {
+		rec := httptest.NewRecorder()
+		require.NoError(t, s.ServeHTTP(rec, httptest.NewRequest("GET", "/truncated/", nil), origin))
+	}
+	assert.Equal(t, 2, calls, "a truncated body must not be served from cache")
+}
+
+// streamingPrivateOrigin declares the response uncacheable up front, then streams slowly.
+type streamingPrivateOrigin struct{ calls atomic.Int32 }
+
+func (o *streamingPrivateOrigin) ServeHTTP(w http.ResponseWriter, r *http.Request) error {
+	o.calls.Add(1)
+	w.Header().Set("Content-Type", "text/html")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	for i := 0; i < 10; i++ {
+		_, _ = w.Write([]byte("chunk"))
+		time.Sleep(50 * time.Millisecond)
+	}
+	return nil
+}
+
+// Followers are released when the leader's response is known to be uncacheable,
+// not when it finishes streaming.
+func TestConcurrentMissCollapse_EarlyReleaseOnUncacheableHeaders(t *testing.T) {
+	s := missCollapseSidekick(t)
+	s.MissCollapseWait = caddy.Duration(10 * time.Second)
+	origin := &streamingPrivateOrigin{}
+
+	start := time.Now()
+	fireConcurrent(t, s, caddyhttp.HandlerFunc(origin.ServeHTTP), "/streaming-private/", 5)
+	elapsed := time.Since(start)
+
+	assert.Equal(t, int32(5), origin.calls.Load())
+	// One stream takes ~500ms. Waiting for the leader to finish first would take ~1s.
+	assert.Less(t, elapsed, 900*time.Millisecond, "followers must not wait for the leader's stream to end")
 }
